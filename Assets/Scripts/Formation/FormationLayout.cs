@@ -25,6 +25,14 @@ public readonly struct FormationLayoutResult
 /// </summary>
 public static class FormationLayout
 {
+    /// <summary>
+    /// True when the drag is wide enough to place a formation at or above its minimum row width.
+    /// </summary>
+    public static bool CanPreview(FormationSettings settings, float dragDistance)
+    {
+        return settings != null && dragDistance >= Mathf.Max(0.01f, settings.minRowWidth);
+    }
+
     public static FormationLayoutResult Calculate(
         FormationSettings settings,
         Vector3 anchor,

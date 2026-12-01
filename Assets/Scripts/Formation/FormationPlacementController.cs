@@ -116,10 +116,9 @@ public class FormationPlacementController : MonoBehaviour
         pressPoint = planePoint;
         isDragging = true;
 
+        // The preview stays hidden until the drag reaches the formation's minimum row width.
         if (previewRenderer != null)
-            previewRenderer.SetVisible(true);
-
-        UpdateLayout(Vector3.zero);
+            previewRenderer.Hide();
     }
 
     private void UpdateDrag(Vector2 screenPosition)
@@ -144,9 +143,20 @@ public class FormationPlacementController : MonoBehaviour
 
     private void UpdateLayout(Vector3 dragVector)
     {
+        if (previewRenderer == null)
+            return;
+
         Vector3 horizontalDrag = Vector3.ProjectOnPlane(dragVector, Vector3.up);
         float dragDistance = horizontalDrag.magnitude;
-        Vector3 rowDirection = dragDistance > 0.001f ? horizontalDrag : GetFallbackRowDirection();
+
+        // Don't preview a formation narrower than its minimum row width.
+        if (!FormationLayout.CanPreview(settings, dragDistance))
+        {
+            previewRenderer.Hide();
+            return;
+        }
+
+        Vector3 rowDirection = horizontalDrag / dragDistance;
         Vector3 stackSide = GetStackSide();
 
         if (settings.flipVertical)
@@ -160,8 +170,8 @@ public class FormationPlacementController : MonoBehaviour
             dragDistance,
             slotPositions);
 
-        if (previewRenderer != null)
-            previewRenderer.SetLayout(slotPositions);
+        previewRenderer.SetLayout(slotPositions);
+        previewRenderer.SetVisible(true);
     }
 
     private void StopDragging()
@@ -213,31 +223,6 @@ public class FormationPlacementController : MonoBehaviour
         }
 
         return false;
-    }
-
-    private Vector3 GetFallbackRowDirection()
-    {
-        GameObject target = ResolveTarget();
-        if (target != null)
-        {
-            Vector3 right = Vector3.ProjectOnPlane(target.transform.right, Vector3.up);
-            if (right.sqrMagnitude > 0.001f)
-                return right;
-
-            Vector3 forward = Vector3.ProjectOnPlane(target.transform.forward, Vector3.up);
-            if (forward.sqrMagnitude > 0.001f)
-                return forward;
-        }
-
-        Camera camera = ResolveCamera();
-        if (camera != null)
-        {
-            Vector3 right = Vector3.ProjectOnPlane(camera.transform.right, Vector3.up);
-            if (right.sqrMagnitude > 0.001f)
-                return right;
-        }
-
-        return Vector3.right;
     }
 
     private Vector3 GetStackSide()
