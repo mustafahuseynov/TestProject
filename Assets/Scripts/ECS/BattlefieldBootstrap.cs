@@ -56,7 +56,37 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Highlight ring color drawn under selected soldiers. Alpha controls its opacity when selected.")]
     [SerializeField] private Color ringColor = new Color(1f, 0.85f, 0.35f, 0.6f);
 
+    [Header("Battle Movement")]
+    [Tooltip("Walking speed in meters per second while marching to a formation slot.")]
+    [Min(0.1f)]
+    [SerializeField] private float battleMoveSpeed = 6f;
+
+    [Tooltip("How quickly soldiers turn toward their travel direction.")]
+    [Min(0.1f)]
+    [SerializeField] private float battleTurnSpeed = 10f;
+
+    [Tooltip("Distance at which a soldier is considered to have reached its slot.")]
+    [Min(0.001f)]
+    [SerializeField] private float battleArriveDistance = 0.05f;
+
+    [Tooltip("Radius in which soldiers push away from one another while marching. Kept below the slot spacing so settled soldiers do not push.")]
+    [Min(0.1f)]
+    [SerializeField] private float battleSeparationRadius = 0.8f;
+
+    [Tooltip("Strength of soldier-to-soldier separation steering.")]
+    [Min(0f)]
+    [SerializeField] private float battleSeparationWeight = 0.9f;
+
+    [Tooltip("Seconds without progress before a soldier recalculates its path.")]
+    [Min(0.1f)]
+    [SerializeField] private float battleStuckTimeLimit = 0.75f;
+
+    [Tooltip("Distance at which a path waypoint counts as visited.")]
+    [Min(0.05f)]
+    [SerializeField] private float battleWaypointTolerance = 0.35f;
+
     private const float RingHeight = 0.02f;
+    private const int PathCapacity = 256;
 
     private void Awake()
     {
@@ -100,6 +130,10 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(SoldierTag),
             typeof(SoldierVisualData),
             typeof(FormationMember),
+            typeof(SoldierMovement),
+            typeof(SoldierMoving),
+            typeof(SoldierRingLink),
+            typeof(PathWaypoint),
             typeof(URPMaterialPropertyBaseColor));
 
         EntityArchetype ringArchetype = entityManager.CreateArchetype(
@@ -149,6 +183,22 @@ public class BattlefieldBootstrap : MonoBehaviour
                         Formation = formation,
                         SlotIndex = slot
                     });
+                    entityManager.SetComponentData(soldiers[slot], new SoldierMovement
+                    {
+                        Target = position,
+                        NextWaypoint = position,
+                        Speed = battleMoveSpeed,
+                        StuckTime = 0f,
+                        WaypointIndex = 0
+                    });
+                    entityManager.SetComponentEnabled<SoldierMoving>(soldiers[slot], false);
+                    entityManager.SetComponentData(soldiers[slot], new SoldierRingLink { Ring = rings[slot] });
+
+                    // Reserve the path buffer once so confirming a battle placement never reallocates.
+                    DynamicBuffer<PathWaypoint> path = entityManager.GetBuffer<PathWaypoint>(soldiers[slot]);
+                    path.ResizeUninitialized(PathCapacity);
+                    path.Clear();
+
                     entityManager.SetComponentData(soldiers[slot], new URPMaterialPropertyBaseColor { Value = baseColor });
                     RenderMeshUtility.AddComponents(
                         soldiers[slot], entityManager, renderDescription, renderMeshArray, soldierMeshInfo);
@@ -159,7 +209,8 @@ public class BattlefieldBootstrap : MonoBehaviour
                     entityManager.SetComponentData(rings[slot], new FormationRingTag
                     {
                         Formation = formation,
-                        SlotIndex = slot
+                        SlotIndex = slot,
+                        Soldier = soldiers[slot]
                     });
                     entityManager.SetComponentData(rings[slot], new URPMaterialPropertyBaseColor { Value = ringHiddenColor });
                     RenderMeshUtility.AddComponents(
@@ -184,13 +235,35 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(FormationSelectionInput),
             typeof(FormationVisualStyle),
             typeof(FormationPlacementRequest),
-            typeof(FormationPlacementSlot));
+            typeof(FormationPlacementSlot),
+            typeof(GameModeState),
+            typeof(BattleMoveRequest),
+            typeof(FormationBattleSettings));
 
         Entity globals = entityManager.CreateEntity(globalsArchetype);
         entityManager.SetComponentData(globals, new FormationVisualStyle
         {
             SelectedColor = ToFloat4(selectedColor),
             RingColor = ToFloat4(ringColor)
+        });
+
+        entityManager.SetComponentData(globals, new GameModeState { Mode = GameMode.Deployment });
+        entityManager.SetComponentData(globals, new BattleMoveRequest
+        {
+            Formation = Entity.Null,
+            SlotCount = 0,
+            Rotation = quaternion.identity,
+            Generation = 0
+        });
+        entityManager.SetComponentData(globals, new FormationBattleSettings
+        {
+            MoveSpeed = battleMoveSpeed,
+            TurnSpeed = battleTurnSpeed,
+            ArriveDistance = battleArriveDistance,
+            SeparationRadius = battleSeparationRadius,
+            SeparationWeight = battleSeparationWeight,
+            StuckTimeLimit = battleStuckTimeLimit,
+            WaypointTolerance = battleWaypointTolerance
         });
 
         // Reserve the preview buffer once so placing a formation never reallocates.

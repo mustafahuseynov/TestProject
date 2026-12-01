@@ -3,9 +3,10 @@ using Unity.Mathematics;
 using Unity.Transforms;
 
 /// <summary>
-/// Applies the slots the player previewed with the existing formation placement drag to every
-/// soldier of the requesting formation. Soldiers keep their slot index, so each entity ends up in
-/// exactly one slot; the highlight rings follow their soldier's slot.
+/// Consumes the slots the player previewed with the existing formation placement drag. In
+/// Deployment mode every soldier of the formation is snapped into its slot immediately; in Battle
+/// mode the slots are forwarded to <see cref="BattlePathAssignmentSystem"/> and soldiers walk
+/// there instead. Slot indices are never changed, so each soldier keeps exactly one target slot.
 /// </summary>
 [UpdateInGroup(typeof(SimulationSystemGroup))]
 [UpdateAfter(typeof(FormationSelectionSystem))]
@@ -14,6 +15,7 @@ public partial struct FormationPlacementSystem : ISystem
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<FormationPlacementRequest>();
+        state.RequireForUpdate<GameModeState>();
     }
 
     public void OnUpdate(ref SystemState state)
@@ -38,8 +40,27 @@ public partial struct FormationPlacementSystem : ISystem
         if (usableSlots <= 0)
             return;
 
-        foreach (var (transform, member) in
-                 SystemAPI.Query<RefRW<LocalTransform>, RefRO<FormationMember>>())
+        RefRW<GameModeState> modeState = SystemAPI.GetSingletonRW<GameModeState>();
+        GameMode mode = modeState.ValueRO.Mode;
+        uint epoch = modeState.ValueRO.PlacementEpoch + 1;
+        modeState.ValueRW.PlacementEpoch = epoch;
+
+        // Battle mode hands the confirmed slots to the path assignment system instead of teleporting.
+        if (mode == GameMode.Battle)
+        {
+            RefRW<BattleMoveRequest> battle = SystemAPI.GetSingletonRW<BattleMoveRequest>();
+            battle.ValueRW.Formation = formation;
+            battle.ValueRW.SlotCount = usableSlots;
+            battle.ValueRW.Rotation = rotation;
+            battle.ValueRW.Generation++;
+            battle.ValueRW.PlacementEpoch = epoch;
+            return;
+        }
+
+        EntityManager entityManager = state.EntityManager;
+
+        foreach (var (transform, member, entity) in
+                 SystemAPI.Query<RefRW<LocalTransform>, RefRO<FormationMember>>().WithEntityAccess())
         {
             if (member.ValueRO.Formation != formation)
                 continue;
@@ -48,8 +69,21 @@ public partial struct FormationPlacementSystem : ISystem
             if ((uint)index >= (uint)usableSlots)
                 continue;
 
-            transform.ValueRW.Position = slots[index].Position;
+            float3 slotPosition = slots[index].Position;
+            transform.ValueRW.Position = slotPosition;
             transform.ValueRW.Rotation = rotation;
+
+            // Deployment is deterministic: cancel any leftover march and park the movement state.
+            entityManager.SetComponentEnabled<SoldierMoving>(entity, false);
+            entityManager.GetBuffer<PathWaypoint>(entity).Clear();
+            entityManager.SetComponentData(entity, new SoldierMovement
+            {
+                Target = slotPosition,
+                NextWaypoint = slotPosition,
+                Speed = 0f,
+                StuckTime = 0f,
+                WaypointIndex = 0
+            });
         }
 
         foreach (var (transform, ring) in

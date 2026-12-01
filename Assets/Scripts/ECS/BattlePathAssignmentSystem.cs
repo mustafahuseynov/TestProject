@@ -1,0 +1,340 @@
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Jobs;
+using Unity.Mathematics;
+using Unity.Transforms;
+
+/// <summary>
+/// Turns a confirmed Battle-Mode placement into marching orders without stalling the frame.
+/// The Hungarian assignment and every soldier's A* path are computed by one Burst job on a worker
+/// thread; this system only gathers inputs, schedules it, and copies the finished paths into
+/// soldier buffers once the job completes.
+/// </summary>
+[UpdateInGroup(typeof(SimulationSystemGroup))]
+[UpdateAfter(typeof(FormationPlacementSystem))]
+public partial struct BattlePathAssignmentSystem : ISystem
+{
+    private const int PathStride = 64;
+    private const int MinPlanCapacity = 256;
+
+    private EntityQuery navigationQuery;
+
+    private bool planningPending;
+    private bool warmedUp;
+    private JobHandle planningHandle;
+    private int planningCount;
+    private float planningMoveSpeed;
+    private uint planningEpoch;
+
+    private NativeList<Entity> gatherSoldiers;
+    private NativeList<float3> gatherStarts;
+    private NativeList<float3> gatherSlots;
+
+    private NativeArray<Entity> planSoldiers;
+    private NativeArray<float3> planStarts;
+    private NativeArray<float3> planSlots;
+    private NativeArray<float3> planGoals;
+    private NativeArray<int> planPathLengths;
+    private NativeArray<float3> planPathPool;
+    private int planCapacity;
+
+    private FormationAssignmentScratch assignmentScratch;
+    private PathfinderScratch pathScratch;
+    private int pathScratchCells;
+
+    public void OnCreate(ref SystemState state)
+    {
+        state.RequireForUpdate<BattleMoveRequest>();
+        state.RequireForUpdate<FormationBattleSettings>();
+        state.RequireForUpdate<GameModeState>();
+
+        navigationQuery = state.GetEntityQuery(ComponentType.ReadOnly<NavigationGrid>());
+
+        gatherSoldiers = new NativeList<Entity>(MinPlanCapacity, Allocator.Persistent);
+        gatherStarts = new NativeList<float3>(MinPlanCapacity, Allocator.Persistent);
+        gatherSlots = new NativeList<float3>(MinPlanCapacity, Allocator.Persistent);
+
+        assignmentScratch = default;
+        pathScratch = default;
+        planCapacity = 0;
+        pathScratchCells = 0;
+        planningPending = false;
+        warmedUp = false;
+    }
+
+    public void OnDestroy(ref SystemState state)
+    {
+        CompletePending();
+
+        if (gatherSoldiers.IsCreated) gatherSoldiers.Dispose();
+        if (gatherStarts.IsCreated) gatherStarts.Dispose();
+        if (gatherSlots.IsCreated) gatherSlots.Dispose();
+
+        DisposePlanBuffers();
+        assignmentScratch.Dispose();
+        pathScratch.Dispose();
+    }
+
+    public void OnUpdate(ref SystemState state)
+    {
+        // Publish a plan as soon as its worker job has finished.
+        if (planningPending && planningHandle.IsCompleted)
+        {
+            planningHandle.Complete();
+            planningPending = false;
+            ApplyPlan(ref state);
+        }
+
+        TryWarmUp();
+
+        // Let an in-flight plan finish first. The one-shot request stays set and is picked up on a
+        // later frame; the epoch check below drops it if a newer placement superseded it.
+        if (planningPending)
+            return;
+
+        RefRW<BattleMoveRequest> request = SystemAPI.GetSingletonRW<BattleMoveRequest>();
+        BattleMoveRequest move = request.ValueRO;
+        if (move.Formation == Entity.Null)
+            return;
+
+        // Consume regardless of validity so a stale request cannot linger.
+        request.ValueRW.Formation = Entity.Null;
+        request.ValueRW.SlotCount = 0;
+
+        GameModeState modeState = SystemAPI.GetSingleton<GameModeState>();
+        if (modeState.Mode != GameMode.Battle || move.PlacementEpoch != modeState.PlacementEpoch)
+            return;
+
+        if (move.SlotCount <= 0 || !SystemAPI.Exists(move.Formation))
+            return;
+
+        DynamicBuffer<FormationPlacementSlot> slots = SystemAPI.GetSingletonBuffer<FormationPlacementSlot>(true);
+        int usableSlots = math.min(move.SlotCount, slots.Length);
+        if (usableSlots <= 0)
+            return;
+
+        SchedulePlan(ref state, move.Formation, slots, usableSlots);
+    }
+
+    /// <summary>
+    /// Runs a zero-count planning job once the grid exists so Burst compilation and the scratch
+    /// allocations happen during startup instead of the first drag release.
+    /// </summary>
+    private void TryWarmUp()
+    {
+        if (warmedUp || planningPending || navigationQuery.IsEmptyIgnoreFilter)
+            return;
+
+        NavigationGrid navigation = navigationQuery.GetSingleton<NavigationGrid>();
+        if (!navigation.Blob.IsCreated)
+            return;
+
+        int cells = navigation.Blob.Value.Width * navigation.Blob.Value.Height;
+        if (cells <= 0)
+            return;
+
+        EnsurePlanCapacity(MinPlanCapacity);
+        assignmentScratch.EnsureCapacity(MinPlanCapacity);
+        EnsurePathScratch(cells);
+
+        var warmup = new BattleMovePlanningJob
+        {
+            Starts = planStarts,
+            Slots = planSlots,
+            Count = 0,
+            Goals = planGoals,
+            PathLengths = planPathLengths,
+            PathPool = planPathPool,
+            PathStride = PathStride,
+            Navigation = default,
+            HasNavigation = false,
+            AssignmentScratch = assignmentScratch,
+            PathScratch = pathScratch
+        };
+
+        warmup.Schedule().Complete();
+        warmedUp = true;
+    }
+
+    private void SchedulePlan(
+        ref SystemState state,
+        Entity formation,
+        DynamicBuffer<FormationPlacementSlot> slots,
+        int usableSlots)
+    {
+        gatherSoldiers.Clear();
+        gatherStarts.Clear();
+
+        foreach (var (transform, member, entity) in
+                 SystemAPI.Query<RefRO<LocalTransform>, RefRO<FormationMember>>().WithEntityAccess())
+        {
+            if (member.ValueRO.Formation != formation)
+                continue;
+
+            gatherSoldiers.Add(entity);
+            gatherStarts.Add(transform.ValueRO.Position);
+        }
+
+        int count = math.min(gatherSoldiers.Length, usableSlots);
+        if (count <= 0)
+            return;
+
+        gatherSlots.Clear();
+        for (int slot = 0; slot < count; slot++)
+            gatherSlots.Add(slots[slot].Position);
+
+        EnsurePlanCapacity(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            planSoldiers[i] = gatherSoldiers[i];
+            planStarts[i] = gatherStarts[i];
+            planSlots[i] = gatherSlots[i];
+        }
+
+        FormationBattleSettings settings = SystemAPI.GetSingleton<FormationBattleSettings>();
+        planningMoveSpeed = settings.MoveSpeed;
+
+        bool hasNavigation = false;
+        NavigationGrid navigation = default;
+        if (!navigationQuery.IsEmptyIgnoreFilter)
+        {
+            navigation = navigationQuery.GetSingleton<NavigationGrid>();
+            if (navigation.Blob.IsCreated)
+            {
+                int cells = navigation.Blob.Value.Width * navigation.Blob.Value.Height;
+                EnsurePathScratch(cells);
+                hasNavigation = cells > 0;
+            }
+        }
+
+        // The job must receive created containers even when navigation is unavailable and unused.
+        if (!hasNavigation)
+            EnsurePathScratch(1);
+
+        assignmentScratch.EnsureCapacity(count);
+        planningEpoch = SystemAPI.GetSingleton<GameModeState>().PlacementEpoch;
+
+        var job = new BattleMovePlanningJob
+        {
+            Starts = planStarts,
+            Slots = planSlots,
+            Count = count,
+            Goals = planGoals,
+            PathLengths = planPathLengths,
+            PathPool = planPathPool,
+            PathStride = PathStride,
+            Navigation = navigation.Blob,
+            HasNavigation = hasNavigation,
+            AssignmentScratch = assignmentScratch,
+            PathScratch = pathScratch
+        };
+
+        planningHandle = job.Schedule();
+        planningPending = true;
+        planningCount = count;
+    }
+
+    private void ApplyPlan(ref SystemState state)
+    {
+        int count = planningCount;
+        planningCount = 0;
+        if (count <= 0)
+            return;
+
+        // Discard the plan if the mode changed or a newer placement superseded it.
+        GameModeState modeState = SystemAPI.GetSingleton<GameModeState>();
+        if (modeState.Mode != GameMode.Battle || modeState.PlacementEpoch != planningEpoch)
+            return;
+
+        EntityManager entityManager = state.EntityManager;
+
+        for (int i = 0; i < count; i++)
+        {
+            Entity entity = planSoldiers[i];
+            if (!entityManager.Exists(entity))
+                continue;
+
+            float3 goal = planGoals[i];
+            int length = planPathLengths[i];
+            int baseIndex = i * PathStride;
+
+            if (length <= 0)
+            {
+                planPathPool[baseIndex] = goal;
+                length = 1;
+            }
+
+            DynamicBuffer<PathWaypoint> path = entityManager.GetBuffer<PathWaypoint>(entity);
+            path.Clear();
+            for (int waypoint = 0; waypoint < length; waypoint++)
+                path.Add(new PathWaypoint { Position = planPathPool[baseIndex + waypoint] });
+
+            entityManager.SetComponentData(entity, new SoldierMovement
+            {
+                Target = goal,
+                NextWaypoint = path[0].Position,
+                Speed = planningMoveSpeed,
+                StuckTime = 0f,
+                WaypointIndex = 0
+            });
+            entityManager.SetComponentEnabled<SoldierMoving>(entity, true);
+        }
+    }
+
+    private void CompletePending()
+    {
+        if (!planningPending)
+            return;
+
+        planningHandle.Complete();
+        planningPending = false;
+        planningCount = 0;
+    }
+
+    private void EnsurePlanCapacity(int count)
+    {
+        if (planCapacity >= count && planSoldiers.IsCreated)
+            return;
+
+        DisposePlanBuffers();
+
+        planCapacity = math.max(count, MinPlanCapacity);
+        planSoldiers = new NativeArray<Entity>(planCapacity, Allocator.Persistent);
+        planStarts = new NativeArray<float3>(planCapacity, Allocator.Persistent);
+        planSlots = new NativeArray<float3>(planCapacity, Allocator.Persistent);
+        planGoals = new NativeArray<float3>(planCapacity, Allocator.Persistent);
+        planPathLengths = new NativeArray<int>(planCapacity, Allocator.Persistent);
+        planPathPool = new NativeArray<float3>(planCapacity * PathStride, Allocator.Persistent);
+    }
+
+    private void EnsurePathScratch(int cells)
+    {
+        if (cells <= 0)
+            return;
+
+        if (pathScratchCells >= cells && pathScratch.IsReadyFor(cells))
+            return;
+
+        pathScratch.EnsureCapacity(cells);
+        pathScratchCells = cells;
+    }
+
+    private void DisposePlanBuffers()
+    {
+        if (planSoldiers.IsCreated) planSoldiers.Dispose();
+        if (planStarts.IsCreated) planStarts.Dispose();
+        if (planSlots.IsCreated) planSlots.Dispose();
+        if (planGoals.IsCreated) planGoals.Dispose();
+        if (planPathLengths.IsCreated) planPathLengths.Dispose();
+        if (planPathPool.IsCreated) planPathPool.Dispose();
+
+        planSoldiers = default;
+        planStarts = default;
+        planSlots = default;
+        planGoals = default;
+        planPathLengths = default;
+        planPathPool = default;
+        planCapacity = 0;
+    }
+}

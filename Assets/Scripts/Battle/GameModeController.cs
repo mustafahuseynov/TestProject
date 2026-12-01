@@ -1,0 +1,65 @@
+using Unity.Entities;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+/// <summary>
+/// Debug control for switching placement behavior at runtime. Toggling only rewrites the
+/// <see cref="GameModeState"/> singleton; formations, entities and slot assignments are untouched.
+/// The active mode is shown in a small OnGUI overlay.
+/// </summary>
+[DisallowMultipleComponent]
+public class GameModeController : MonoBehaviour
+{
+    [Tooltip("Key that toggles between Deployment and Battle mode.")]
+    [SerializeField] private Key toggleKey = Key.Tab;
+
+    [Header("Overlay")]
+    [SerializeField] private Vector2 overlayOffset = new Vector2(10f, 10f);
+    [SerializeField] private Vector2 overlaySize = new Vector2(380f, 54f);
+
+    private void Update()
+    {
+        Keyboard keyboard = Keyboard.current;
+        if (keyboard == null)
+            return;
+
+        if (keyboard[toggleKey].wasPressedThisFrame)
+            ToggleMode();
+    }
+
+    private static void ToggleMode()
+    {
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+            return;
+
+        EntityManager entityManager = world.EntityManager;
+        using EntityQuery query = entityManager.CreateEntityQuery(ComponentType.ReadWrite<GameModeState>());
+        if (query.IsEmptyIgnoreFilter)
+            return;
+
+        Entity entity = query.GetSingletonEntity();
+        GameModeState state = entityManager.GetComponentData<GameModeState>(entity);
+        state.Mode = state.Mode == GameMode.Deployment ? GameMode.Battle : GameMode.Deployment;
+        entityManager.SetComponentData(entity, state);
+    }
+
+    private void OnGUI()
+    {
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+            return;
+
+        EntityManager entityManager = world.EntityManager;
+        using EntityQuery query = entityManager.CreateEntityQuery(ComponentType.ReadOnly<GameModeState>());
+        if (query.IsEmptyIgnoreFilter)
+            return;
+
+        GameMode mode = entityManager.GetComponentData<GameModeState>(query.GetSingletonEntity()).Mode;
+        string label = mode == GameMode.Battle
+            ? "MODE: BATTLE\n[Tab] switch to Deployment  |  Right-drag a selected formation to march"
+            : "MODE: DEPLOYMENT\n[Tab] switch to Battle  |  Right-drag a selected formation to place";
+
+        GUI.Box(new Rect(overlayOffset.x, overlayOffset.y, overlaySize.x, overlaySize.y), label);
+    }
+}

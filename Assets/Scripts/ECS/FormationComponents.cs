@@ -38,6 +38,7 @@ public struct FormationRingTag : IComponentData
 {
     public Entity Formation;
     public int SlotIndex;
+    public Entity Soldier;
 }
 
 /// <summary>The single formation that is currently selected, if any.</summary>
