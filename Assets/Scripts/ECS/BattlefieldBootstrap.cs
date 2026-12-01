@@ -1,0 +1,472 @@
+using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Rendering;
+using Unity.Transforms;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Builds the initial ECS battlefield: formations, soldier entities and their Entities Graphics
+/// render components, plus the singleton entity the Mono side talks to. Everything the gameplay
+/// systems use afterwards lives in the ECS world; this component only seeds it.
+/// </summary>
+[DefaultExecutionOrder(-100)]
+[DisallowMultipleComponent]
+public class BattlefieldBootstrap : MonoBehaviour
+{
+    [Header("Formations")]
+    [Tooltip("Number of formations created at startup.")]
+    [SerializeField] private int formationCount = 2;
+
+    [Tooltip("Soldiers per formation. Each soldier is one entity.")]
+    [SerializeField] private int soldiersPerFormation = 200;
+
+    [Tooltip("Soldiers per row in the initial grid layout. Also caps how the formation looks before it is re-placed.")]
+    [SerializeField] private int soldiersPerRow = 20;
+
+    [Tooltip("World-space distance between neighbouring soldiers in the initial layout.")]
+    [SerializeField] private float slotSpacing = 1f;
+
+    [Tooltip("Center of the first formation, on the floor.")]
+    [SerializeField] private Vector3 firstFormationPosition = new Vector3(-2f, 0f, 6f);
+
+    [Tooltip("Distance between formation centers along +Z.")]
+    [SerializeField] private float formationDepthGap = 18f;
+
+    [Header("Soldier")]
+    [Tooltip("Capsule radius used for the soldier mesh and for click picking.")]
+    [SerializeField] private float soldierRadius = 0.35f;
+
+    [Tooltip("Soldier height. The mesh pivot sits at the feet so the entity position is the floor contact point.")]
+    [SerializeField] private float soldierHeight = 1.8f;
+
+    [Header("Visuals")]
+    [Tooltip("Per-formation body color. Repeats when there are more formations than colors.")]
+    [SerializeField] private Color[] formationColors =
+    {
+        new Color(0.25f, 0.45f, 0.8f, 1f),
+        new Color(0.75f, 0.32f, 0.28f, 1f)
+    };
+
+    [Tooltip("Body color used for the selected formation.")]
+    [SerializeField] private Color selectedColor = new Color(1f, 0.78f, 0.25f, 1f);
+
+    [Tooltip("Highlight ring color drawn under selected soldiers. Alpha controls its opacity when selected.")]
+    [SerializeField] private Color ringColor = new Color(1f, 0.85f, 0.35f, 0.6f);
+
+    private const float RingHeight = 0.02f;
+
+    private void Awake()
+    {
+        if (formationCount <= 0 || soldiersPerFormation <= 0 || soldiersPerRow <= 0)
+            return;
+
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+        {
+            Debug.LogWarning("BattlefieldBootstrap could not find the default ECS world; no soldiers were created.");
+            return;
+        }
+
+        EntityManager entityManager = world.EntityManager;
+        if (HasGlobals(entityManager))
+            return;
+
+        soldierRadius = Mathf.Max(0.05f, soldierRadius);
+        soldierHeight = Mathf.Max(soldierRadius * 2f, soldierHeight);
+        slotSpacing = Mathf.Max(0.05f, slotSpacing);
+
+        CreateGlobals(entityManager);
+
+        Mesh soldierMesh = CreateCapsuleMesh(soldierRadius / soldierHeight, 12, 6);
+        Mesh ringMesh = CreateRingMesh(soldierRadius * 1.2f, soldierRadius * 1.45f, 40);
+        Material bodyMaterial = CreateBodyMaterial();
+        Material ringMaterial = CreateRingMaterial();
+        if (bodyMaterial == null || ringMaterial == null)
+            return;
+
+        var renderMeshArray = new RenderMeshArray(
+            new[] { bodyMaterial, ringMaterial },
+            new[] { soldierMesh, ringMesh });
+
+        MaterialMeshInfo soldierMeshInfo = MaterialMeshInfo.FromRenderMeshArrayIndices(0, 0);
+        MaterialMeshInfo ringMeshInfo = MaterialMeshInfo.FromRenderMeshArrayIndices(1, 1);
+        var renderDescription = new RenderMeshDescription(ShadowCastingMode.On, receiveShadows: true);
+
+        EntityArchetype soldierArchetype = entityManager.CreateArchetype(
+            typeof(LocalTransform),
+            typeof(SoldierTag),
+            typeof(SoldierVisualData),
+            typeof(FormationMember),
+            typeof(URPMaterialPropertyBaseColor));
+
+        EntityArchetype ringArchetype = entityManager.CreateArchetype(
+            typeof(LocalTransform),
+            typeof(FormationRingTag),
+            typeof(URPMaterialPropertyBaseColor));
+
+        EntityArchetype formationArchetype = entityManager.CreateArchetype(
+            typeof(FormationData),
+            typeof(FormationSelected));
+
+        float4 ringHiddenColor = new float4(ToFloat4(ringColor).xyz, 0f);
+
+        for (int formationIndex = 0; formationIndex < formationCount; formationIndex++)
+        {
+            float4 baseColor = ResolveFormationColor(formationIndex);
+            Entity formation = entityManager.CreateEntity(formationArchetype);
+            entityManager.SetComponentData(formation, new FormationData
+            {
+                Index = formationIndex,
+                SoldierCount = soldiersPerFormation,
+                BaseColor = baseColor
+            });
+            entityManager.SetComponentEnabled<FormationSelected>(formation, false);
+
+            var center = (float3)(firstFormationPosition + new Vector3(0f, 0f, formationIndex * formationDepthGap));
+
+            using (var soldiers = new NativeArray<Entity>(soldiersPerFormation, Allocator.Temp))
+            using (var rings = new NativeArray<Entity>(soldiersPerFormation, Allocator.Temp))
+            {
+                entityManager.CreateEntity(soldierArchetype, soldiers);
+                entityManager.CreateEntity(ringArchetype, rings);
+
+                for (int slot = 0; slot < soldiersPerFormation; slot++)
+                {
+                    float3 position = GetInitialSlotPosition(center, slot);
+
+                    entityManager.SetComponentData(soldiers[slot], LocalTransform.FromPositionRotationScale(
+                        position, quaternion.identity, soldierHeight));
+                    entityManager.SetComponentData(soldiers[slot], new SoldierVisualData
+                    {
+                        Radius = soldierRadius,
+                        Height = soldierHeight
+                    });
+                    entityManager.SetComponentData(soldiers[slot], new FormationMember
+                    {
+                        Formation = formation,
+                        SlotIndex = slot
+                    });
+                    entityManager.SetComponentData(soldiers[slot], new URPMaterialPropertyBaseColor { Value = baseColor });
+                    RenderMeshUtility.AddComponents(
+                        soldiers[slot], entityManager, renderDescription, renderMeshArray, soldierMeshInfo);
+
+                    // Rings are independent entities so the soldier's uniform mesh scale cannot distort them.
+                    entityManager.SetComponentData(rings[slot], LocalTransform.FromPositionRotationScale(
+                        position, quaternion.identity, 1f));
+                    entityManager.SetComponentData(rings[slot], new FormationRingTag
+                    {
+                        Formation = formation,
+                        SlotIndex = slot
+                    });
+                    entityManager.SetComponentData(rings[slot], new URPMaterialPropertyBaseColor { Value = ringHiddenColor });
+                    RenderMeshUtility.AddComponents(
+                        rings[slot], entityManager, renderDescription, renderMeshArray, ringMeshInfo);
+                }
+            }
+        }
+    }
+
+    private static bool HasGlobals(EntityManager entityManager)
+    {
+        using (EntityQuery query = entityManager.CreateEntityQuery(ComponentType.ReadOnly<FormationSelectionState>()))
+        {
+            return !query.IsEmptyIgnoreFilter;
+        }
+    }
+
+    private void CreateGlobals(EntityManager entityManager)
+    {
+        EntityArchetype globalsArchetype = entityManager.CreateArchetype(
+            typeof(FormationSelectionState),
+            typeof(FormationSelectionInput),
+            typeof(FormationVisualStyle),
+            typeof(FormationPlacementRequest),
+            typeof(FormationPlacementSlot));
+
+        Entity globals = entityManager.CreateEntity(globalsArchetype);
+        entityManager.SetComponentData(globals, new FormationVisualStyle
+        {
+            SelectedColor = ToFloat4(selectedColor),
+            RingColor = ToFloat4(ringColor)
+        });
+
+        // Reserve the preview buffer once so placing a formation never reallocates.
+        entityManager.GetBuffer<FormationPlacementSlot>(globals).ResizeUninitialized(soldiersPerFormation);
+    }
+
+    private float3 GetInitialSlotPosition(float3 center, int slot)
+    {
+        int perRow = Mathf.Max(1, soldiersPerRow);
+        int rowCount = Mathf.CeilToInt((float)soldiersPerFormation / perRow);
+        int row = slot / perRow;
+        int column = slot % perRow;
+        int soldiersInRow = Mathf.Min(perRow, soldiersPerFormation - row * perRow);
+
+        float fullWidth = (perRow - 1) * slotSpacing;
+        float rowWidth = (soldiersInRow - 1) * slotSpacing;
+        float depth = (rowCount - 1) * slotSpacing;
+
+        float x = center.x - fullWidth * 0.5f + (fullWidth - rowWidth) * 0.5f + column * slotSpacing;
+        float z = center.z - depth * 0.5f + row * slotSpacing;
+        return new float3(x, center.y, z);
+    }
+
+    private float4 ResolveFormationColor(int formationIndex)
+    {
+        if (formationColors == null || formationColors.Length == 0)
+            return new float4(0.6f, 0.6f, 0.6f, 1f);
+
+        return ToFloat4(formationColors[formationIndex % formationColors.Length]);
+    }
+
+    private static float4 ToFloat4(Color color)
+    {
+        Color linear = color.linear;
+        return new float4(linear.r, linear.g, linear.b, linear.a);
+    }
+
+    private static Material CreateBodyMaterial()
+    {
+        Shader shader = ResolveShader(
+            "Universal Render Pipeline/Lit",
+            "Universal Render Pipeline/Simple Lit",
+            "Standard");
+        if (shader == null)
+            return null;
+
+        var material = new Material(shader)
+        {
+            name = "Soldier Body (Runtime)",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+
+        SetBaseColor(material, Color.white);
+        return material;
+    }
+
+    private static Material CreateRingMaterial()
+    {
+        Shader shader = ResolveShader(
+            "Universal Render Pipeline/Unlit",
+            "Unlit/Color");
+        if (shader == null)
+            return null;
+
+        var material = new Material(shader)
+        {
+            name = "Soldier Ring (Runtime)",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+
+        SetBaseColor(material, Color.white);
+        MakeTransparent(material);
+        return material;
+    }
+
+    private static Shader ResolveShader(params string[] names)
+    {
+        for (int i = 0; i < names.Length; i++)
+        {
+            Shader shader = Shader.Find(names[i]);
+            if (shader != null)
+                return shader;
+        }
+
+        Debug.LogWarning("BattlefieldBootstrap could not find a shader for " + string.Join(", ", names));
+        return null;
+    }
+
+    private static void SetBaseColor(Material material, Color color)
+    {
+        if (material.HasProperty("_BaseColor"))
+            material.SetColor("_BaseColor", color);
+        else if (material.HasProperty("_Color"))
+            material.SetColor("_Color", color);
+    }
+
+    private static void MakeTransparent(Material material)
+    {
+        if (!material.HasProperty("_Surface"))
+            return;
+
+        material.SetFloat("_Surface", 1f);
+        if (material.HasProperty("_Blend"))
+            material.SetFloat("_Blend", 0f);
+        material.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
+        material.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+        material.SetFloat("_ZWrite", 0f);
+        material.DisableKeyword("_SURFACE_TYPE_OPAQUE");
+        material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+        material.renderQueue = (int)RenderQueue.Transparent;
+    }
+
+    /// <summary>
+    /// Capsule with its pivot at the feet and a total height of 1, so a uniform LocalTransform scale
+    /// gives the soldier its height. The radius is passed in the same normalized units.
+    /// </summary>
+    private static Mesh CreateCapsuleMesh(float radius, int segments, int hemisphereRings)
+    {
+        const float height = 1f;
+        radius = Mathf.Clamp(radius, 0.001f, height * 0.499f);
+        segments = Mathf.Max(3, segments);
+        hemisphereRings = Mathf.Max(2, hemisphereRings);
+
+        float cylinderTop = height - radius;
+        var profiles = new List<Vector2>(hemisphereRings * 2 + 1);
+
+        for (int i = 0; i <= hemisphereRings; i++)
+        {
+            float phi = -0.5f * Mathf.PI + 0.5f * Mathf.PI * (i / (float)hemisphereRings);
+            profiles.Add(new Vector2(radius + radius * Mathf.Sin(phi), radius * Mathf.Cos(phi)));
+        }
+
+        if (cylinderTop > radius + 1e-4f)
+            profiles.Add(new Vector2(cylinderTop, radius));
+
+        for (int i = 1; i <= hemisphereRings; i++)
+        {
+            float phi = 0.5f * Mathf.PI * (i / (float)hemisphereRings);
+            profiles.Add(new Vector2(cylinderTop + radius * Mathf.Sin(phi), radius * Mathf.Cos(phi)));
+        }
+
+        var vertices = new List<Vector3>();
+        var normals = new List<Vector3>();
+        var triangles = new List<int>();
+        var ringStart = new int[profiles.Count];
+        var ringIsPole = new bool[profiles.Count];
+
+        for (int ring = 0; ring < profiles.Count; ring++)
+        {
+            float y = profiles[ring].x;
+            float ringRadius = profiles[ring].y;
+            ringStart[ring] = vertices.Count;
+            ringIsPole[ring] = ringRadius <= 1e-5f;
+
+            float3 sphereCenter = new float3(0f, y < radius ? radius : (y > cylinderTop ? cylinderTop : y), 0f);
+
+            if (ringIsPole[ring])
+            {
+                vertices.Add(new Vector3(0f, y, 0f));
+                normals.Add(new Vector3(0f, y < 0.5f ? -1f : 1f, 0f));
+                continue;
+            }
+
+            for (int i = 0; i < segments; i++)
+            {
+                float angle = 2f * Mathf.PI * (i / (float)segments);
+                var vertex = new Vector3(Mathf.Cos(angle) * ringRadius, y, Mathf.Sin(angle) * ringRadius);
+                vertices.Add(vertex);
+
+                Vector3 normal = y > radius + 1e-5f && y < cylinderTop - 1e-5f
+                    ? new Vector3(vertex.x, 0f, vertex.z).normalized
+                    : (Vector3)math.normalize((float3)vertex - sphereCenter);
+                normals.Add(normal.normalized);
+            }
+        }
+
+        for (int ring = 0; ring < profiles.Count - 1; ring++)
+        {
+            int lowerStart = ringStart[ring];
+            int upperStart = ringStart[ring + 1];
+            bool lowerPole = ringIsPole[ring];
+            bool upperPole = ringIsPole[ring + 1];
+
+            for (int i = 0; i < segments; i++)
+            {
+                int next = (i + 1) % segments;
+
+                if (lowerPole)
+                {
+                    triangles.Add(lowerStart);
+                    triangles.Add(upperStart + i);
+                    triangles.Add(upperStart + next);
+                }
+                else if (upperPole)
+                {
+                    triangles.Add(lowerStart + i);
+                    triangles.Add(upperStart);
+                    triangles.Add(lowerStart + next);
+                }
+                else
+                {
+                    int lowerCurrent = lowerStart + i;
+                    int lowerNext = lowerStart + next;
+                    int upperCurrent = upperStart + i;
+                    int upperNext = upperStart + next;
+
+                    triangles.Add(lowerCurrent);
+                    triangles.Add(upperCurrent);
+                    triangles.Add(lowerNext);
+                    triangles.Add(lowerNext);
+                    triangles.Add(upperCurrent);
+                    triangles.Add(upperNext);
+                }
+            }
+        }
+
+        var mesh = new Mesh
+        {
+            name = "Soldier Capsule (Runtime)",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        mesh.SetVertices(vertices);
+        mesh.SetNormals(normals);
+        mesh.SetTriangles(triangles, 0);
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    private static Mesh CreateRingMesh(float innerRadius, float outerRadius, int segments)
+    {
+        segments = Mathf.Max(3, segments);
+        innerRadius = Mathf.Max(0.01f, innerRadius);
+        outerRadius = Mathf.Max(innerRadius + 0.01f, outerRadius);
+
+        var vertices = new Vector3[segments * 2];
+        var normals = new Vector3[vertices.Length];
+        var triangles = new int[segments * 6];
+
+        for (int i = 0; i < segments; i++)
+        {
+            float angle = 2f * Mathf.PI * (i / (float)segments);
+            float cos = Mathf.Cos(angle);
+            float sin = Mathf.Sin(angle);
+
+            vertices[i * 2] = new Vector3(cos * innerRadius, RingHeight, sin * innerRadius);
+            vertices[i * 2 + 1] = new Vector3(cos * outerRadius, RingHeight, sin * outerRadius);
+            normals[i * 2] = Vector3.up;
+            normals[i * 2 + 1] = Vector3.up;
+        }
+
+        int triangleIndex = 0;
+        for (int i = 0; i < segments; i++)
+        {
+            int next = (i + 1) % segments;
+            int innerCurrent = i * 2;
+            int outerCurrent = i * 2 + 1;
+            int innerNext = next * 2;
+            int outerNext = next * 2 + 1;
+
+            triangles[triangleIndex++] = innerCurrent;
+            triangles[triangleIndex++] = innerNext;
+            triangles[triangleIndex++] = outerNext;
+            triangles[triangleIndex++] = innerCurrent;
+            triangles[triangleIndex++] = outerNext;
+            triangles[triangleIndex++] = outerCurrent;
+        }
+
+        var mesh = new Mesh
+        {
+            name = "Soldier Ring (Runtime)",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+}

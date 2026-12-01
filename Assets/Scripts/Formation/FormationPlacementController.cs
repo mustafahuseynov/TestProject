@@ -1,24 +1,26 @@
 using System.Collections.Generic;
+using Unity.Entities;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
 /// <summary>
-/// Starts a formation preview when the right mouse button is pressed on the referenced
-/// plain GameObject, follows the drag direction, and hides the preview on release.
+/// Starts a formation preview when the right mouse button is pressed on the referenced plain
+/// GameObject, follows the drag direction, and hands the previewed slots to the ECS formation
+/// placement system when the button is released.
 /// </summary>
 [DisallowMultipleComponent]
 [RequireComponent(typeof(FormationPreviewRenderer))]
 public class FormationPlacementController : MonoBehaviour
 {
     [Header("References")]
-    [Tooltip("Plain GameObject that is right-clicked to start the drag and used as the formation anchor. Defaults to this object.")]
+    [Tooltip("Plain GameObject that is right-clicked to start the drag. Hits on its collider provide the floor height for the formation. Defaults to this object.")]
     [SerializeField] private GameObject formationTarget;
 
     [Tooltip("Camera used for mouse raycasts. Defaults to Camera.main.")]
     [SerializeField] private Camera targetCamera;
 
     [Header("Interaction")]
-    [Tooltip("Layers used to detect the initial right-click on the target.")]
+    [Tooltip("Layers used to detect the initial right-click and the floor point under the cursor.")]
     [SerializeField] private LayerMask interactionLayers = ~0;
 
     [Tooltip("Maximum raycast distance for the initial right-click.")]
@@ -36,7 +38,14 @@ public class FormationPlacementController : MonoBehaviour
     private FormationPreviewRenderer previewRenderer;
     private Plane dragPlane;
     private Vector3 pressPoint;
+    private Quaternion previewRotation = Quaternion.identity;
+    private Entity selectedFormation = Entity.Null;
+    private int selectedSoldierCount;
     private bool isDragging;
+    private bool hasPreview;
+
+    /// <summary>True while the player is drawing a formation preview with the right mouse button.</summary>
+    public bool IsDragging => isDragging;
 
     private void Awake()
     {
@@ -71,7 +80,13 @@ public class FormationPlacementController : MonoBehaviour
 
         if (isDragging)
         {
-            if (mouse.rightButton.wasReleasedThisFrame || !mouse.rightButton.isPressed)
+            if (mouse.rightButton.wasReleasedThisFrame)
+            {
+                EndDrag();
+                return;
+            }
+
+            if (!mouse.rightButton.isPressed)
             {
                 StopDragging();
                 return;
@@ -102,19 +117,22 @@ public class FormationPlacementController : MonoBehaviour
         if (camera == null || target == null)
             return;
 
+        // The preview belongs to a selected formation: it shows the slots its soldiers will occupy.
+        if (!TryGetSelectedFormation(out Entity formation, out int soldierCount))
+            return;
+
         Ray ray = camera.ScreenPointToRay(screenPosition);
-        dragPlane = new Plane(Vector3.up, target.transform.position);
-
-        if (!dragPlane.Raycast(ray, out float enter))
+        if (!TryGetGroundPoint(ray, target, out Vector3 groundPoint))
             return;
 
-        Vector3 planePoint = ray.GetPoint(enter);
-        if (!IsPressOnTarget(ray, planePoint, target))
-            return;
-
-        ReserveSlotBuffer();
-        pressPoint = planePoint;
+        dragPlane = new Plane(Vector3.up, groundPoint);
+        pressPoint = groundPoint;
+        selectedFormation = formation;
+        selectedSoldierCount = soldierCount;
         isDragging = true;
+        hasPreview = false;
+
+        ReserveSlotBuffer(soldierCount);
 
         // The preview stays hidden until the drag reaches the formation's minimum row width.
         if (previewRenderer != null)
@@ -152,6 +170,7 @@ public class FormationPlacementController : MonoBehaviour
         // Don't preview a formation narrower than its minimum row width.
         if (!FormationLayout.CanPreview(settings, dragDistance))
         {
+            hasPreview = false;
             previewRenderer.Hide();
             return;
         }
@@ -168,43 +187,139 @@ public class FormationPlacementController : MonoBehaviour
             rowDirection,
             stackSide,
             dragDistance,
-            slotPositions);
+            slotPositions,
+            selectedSoldierCount);
+
+        previewRotation = Quaternion.LookRotation(rowDirection, Vector3.up);
 
         previewRenderer.SetLayout(slotPositions);
         previewRenderer.SetVisible(true);
+        hasPreview = true;
+    }
+
+    private void EndDrag()
+    {
+        if (hasPreview)
+            SubmitPlacement();
+
+        StopDragging();
     }
 
     private void StopDragging()
     {
         isDragging = false;
+        hasPreview = false;
+        selectedFormation = Entity.Null;
+        selectedSoldierCount = 0;
 
         if (previewRenderer != null)
             previewRenderer.Hide();
     }
 
-    private void ReserveSlotBuffer()
+    /// <summary>
+    /// Hands the previewed slots to the ECS so the placement system can move every soldier of the
+    /// selected formation into its slot.
+    /// </summary>
+    private void SubmitPlacement()
     {
-        int slotCount = settings != null ? settings.totalSlots : 0;
-        if (slotPositions.Capacity < slotCount)
-            slotPositions.Capacity = slotCount;
+        if (selectedFormation == Entity.Null || slotPositions.Count == 0)
+            return;
+
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+            return;
+
+        EntityManager entityManager = world.EntityManager;
+        using (EntityQuery query = entityManager.CreateEntityQuery(
+                   ComponentType.ReadWrite<FormationPlacementRequest>(),
+                   ComponentType.ReadWrite<FormationPlacementSlot>()))
+        {
+            if (query.IsEmptyIgnoreFilter)
+                return;
+
+            Entity globals = query.GetSingletonEntity();
+            DynamicBuffer<FormationPlacementSlot> buffer = entityManager.GetBuffer<FormationPlacementSlot>(globals);
+            int slotCount = Mathf.Min(slotPositions.Count, selectedSoldierCount);
+            buffer.ResizeUninitialized(slotCount);
+
+            for (int i = 0; i < slotCount; i++)
+                buffer[i] = new FormationPlacementSlot { Position = slotPositions[i] };
+
+            entityManager.SetComponentData(globals, new FormationPlacementRequest
+            {
+                Formation = selectedFormation,
+                SlotCount = slotCount,
+                Rotation = previewRotation
+            });
+        }
     }
 
-    private bool IsPressOnTarget(Ray ray, Vector3 planePoint, GameObject target)
+    private void ReserveSlotBuffer(int slotCount = 0)
+    {
+        int capacity = Mathf.Max(slotCount, settings != null ? settings.totalSlots : 0);
+        if (slotPositions.Capacity < capacity)
+            slotPositions.Capacity = capacity;
+    }
+
+    /// <summary>
+    /// Resolves the floor point under the press. The collider hit is preferred so slots use the real
+    /// floor height; targets without colliders fall back to the target plane.
+    /// </summary>
+    private bool TryGetGroundPoint(Ray ray, GameObject target, out Vector3 groundPoint)
     {
         Transform targetTransform = target.transform;
+        groundPoint = Vector3.zero;
 
-        if (HasColliders(targetTransform))
+        if (Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, interactionLayers, QueryTriggerInteraction.Ignore))
         {
-            if (!Physics.Raycast(ray, out RaycastHit hit, maxRayDistance, interactionLayers, QueryTriggerInteraction.Ignore))
+            if (hit.transform != targetTransform && !hit.transform.IsChildOf(targetTransform))
                 return false;
 
-            return hit.transform == targetTransform || hit.transform.IsChildOf(targetTransform);
+            groundPoint = hit.point;
+            return true;
         }
 
-        if (RayIntersectsRendererBounds(ray, targetTransform))
-            return true;
+        if (HasColliders(targetTransform))
+            return false;
 
-        return Vector3.Distance(planePoint, targetTransform.position) <= pressPickRadius;
+        var plane = new Plane(Vector3.up, targetTransform.position);
+        if (!plane.Raycast(ray, out float enter))
+            return false;
+
+        Vector3 planePoint = ray.GetPoint(enter);
+        if (!RayIntersectsRendererBounds(ray, targetTransform) &&
+            Vector3.Distance(planePoint, targetTransform.position) > pressPickRadius)
+            return false;
+
+        groundPoint = planePoint;
+        return true;
+    }
+
+    /// <summary>Reads the formation the selection system has marked as selected.</summary>
+    private static bool TryGetSelectedFormation(out Entity formation, out int soldierCount)
+    {
+        formation = Entity.Null;
+        soldierCount = 0;
+
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+            return false;
+
+        EntityManager entityManager = world.EntityManager;
+        using (EntityQuery query = entityManager.CreateEntityQuery(ComponentType.ReadOnly<FormationSelectionState>()))
+        {
+            if (query.IsEmptyIgnoreFilter)
+                return false;
+
+            Entity selected = entityManager.GetComponentData<FormationSelectionState>(query.GetSingletonEntity()).Selected;
+            if (selected == Entity.Null || !entityManager.Exists(selected) ||
+                !entityManager.HasComponent<FormationData>(selected))
+                return false;
+
+            formation = selected;
+            soldierCount = entityManager.GetComponentData<FormationData>(selected).SoldierCount;
+            return soldierCount > 0;
+        }
     }
 
     private static bool HasColliders(Transform target)

@@ -39,7 +39,8 @@ public static class FormationLayout
         Vector3 rowDirection,
         Vector3 stackSide,
         float dragDistance,
-        List<Vector3> results)
+        List<Vector3> results,
+        int slotCountOverride = 0)
     {
         if (results == null)
             throw new System.ArgumentNullException(nameof(results));
@@ -61,7 +62,7 @@ public static class FormationLayout
         float minRowWidth = Mathf.Max(0.01f, settings.minRowWidth);
         float spacing = Mathf.Max(0.01f, settings.slotSpacing);
         float maxDragWidth = Mathf.Max(minRowWidth, settings.maxFormationWidth);
-        int totalSlots = Mathf.Max(1, settings.totalSlots);
+        int totalSlots = Mathf.Max(1, slotCountOverride > 0 ? slotCountOverride : settings.totalSlots);
         int maxSlotsPerRow = Mathf.Max(1, settings.maxSlotsPerRow);
 
         float dragWidth = Mathf.Clamp(dragDistance, minRowWidth, maxDragWidth);

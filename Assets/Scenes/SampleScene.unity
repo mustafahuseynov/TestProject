@@ -690,6 +690,8 @@ GameObject:
   - component: {fileID: 1391424039}
   - component: {fileID: 1391424038}
   - component: {fileID: 1391424037}
+  - component: {fileID: 1391424040}
+  - component: {fileID: 1391424041}
   m_Layer: 0
   m_Name: GameObject
   m_TagString: Untagged
@@ -740,6 +742,45 @@ MonoBehaviour:
   previewColor: {r: 0.2, g: 0.75, b: 1, a: 0.65}
   markerDiameter: 0.8
   surfaceOffset: 0.02
+--- !u!114 &1391424040
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1391424036}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 87e71dc7c5d4e44854fe7680f93f538a, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::BattlefieldBootstrap
+  formationCount: 2
+  soldiersPerFormation: 200
+  soldiersPerRow: 20
+  slotSpacing: 1
+  firstFormationPosition: {x: -2, y: 0, z: 6}
+  formationDepthGap: 18
+  soldierRadius: 0.35
+  soldierHeight: 1.8
+  formationColors:
+  - {r: 0.25, g: 0.45, b: 0.8, a: 1}
+  - {r: 0.75, g: 0.32, b: 0.28, a: 1}
+  selectedColor: {r: 1, g: 0.78, b: 0.25, a: 1}
+  ringColor: {r: 1, g: 0.85, b: 0.35, a: 0.6}
+--- !u!114 &1391424041
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1391424036}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 371c97ef0c29d6af7af4756f68cba32f, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::FormationSelectionController
+  targetCamera: {fileID: 330585545}
+  placementController: {fileID: 1391424037}
 --- !u!4 &1391424039
 Transform:
   m_ObjectHideFlags: 0
