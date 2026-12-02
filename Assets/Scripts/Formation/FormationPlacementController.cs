@@ -41,6 +41,7 @@ public class FormationPlacementController : MonoBehaviour
     private Quaternion previewRotation = Quaternion.identity;
     private Entity selectedFormation = Entity.Null;
     private int selectedSoldierCount;
+    private int placementSeed;
     private bool isDragging;
     private bool hasPreview;
 
@@ -242,8 +243,19 @@ public class FormationPlacementController : MonoBehaviour
             int slotCount = Mathf.Min(slotPositions.Count, selectedSoldierCount);
             buffer.ResizeUninitialized(slotCount);
 
+            // Stationed soldiers drift slightly from their exact slot; the preview list stays clean.
+            // A fresh seed per submission re-rolls the scatter while keeping it fixed until the next placement.
+            uint seed = unchecked((uint)++placementSeed);
+            float jitter = settings != null ? settings.stationPositionJitter : 0f;
+
             for (int i = 0; i < slotCount; i++)
-                buffer[i] = new FormationPlacementSlot { Position = slotPositions[i] };
+            {
+                buffer[i] = new FormationPlacementSlot
+                {
+                    Position = FormationImperfection.Scatter(
+                        slotPositions[i], previewRotation, jitter, FormationImperfection.Hash(seed, i))
+                };
+            }
 
             entityManager.SetComponentData(globals, new FormationPlacementRequest
             {

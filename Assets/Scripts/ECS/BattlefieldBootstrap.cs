@@ -35,6 +35,10 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Distance between formation centers along +Z.")]
     [SerializeField] private float formationDepthGap = 18f;
 
+    [Tooltip("Maximum distance, in world units, each soldier may drift from its spawn slot so the initial formation does not look machine-perfect.")]
+    [Min(0f)]
+    [SerializeField] private float stationPositionJitter = 0.3f;
+
     [Header("Soldier")]
     [Tooltip("Capsule radius used for the soldier mesh and for click picking.")]
     [SerializeField] private float soldierRadius = 0.35f;
@@ -107,6 +111,7 @@ public class BattlefieldBootstrap : MonoBehaviour
         soldierRadius = Mathf.Max(0.05f, soldierRadius);
         soldierHeight = Mathf.Max(soldierRadius * 2f, soldierHeight);
         slotSpacing = Mathf.Max(0.05f, slotSpacing);
+        stationPositionJitter = Mathf.Max(0f, stationPositionJitter);
 
         CreateGlobals(entityManager);
 
@@ -170,6 +175,11 @@ public class BattlefieldBootstrap : MonoBehaviour
                 for (int slot = 0; slot < soldiersPerFormation; slot++)
                 {
                     float3 position = GetInitialSlotPosition(center, slot);
+                    position = (float3)FormationImperfection.Scatter(
+                        (Vector3)position,
+                        Quaternion.identity,
+                        stationPositionJitter,
+                        FormationImperfection.Hash((uint)(formationIndex + 1), slot));
 
                     entityManager.SetComponentData(soldiers[slot], LocalTransform.FromPositionRotationScale(
                         position, quaternion.identity, soldierHeight));
