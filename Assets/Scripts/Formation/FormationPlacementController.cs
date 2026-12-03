@@ -6,7 +6,8 @@ using UnityEngine.InputSystem;
 /// <summary>
 /// Starts a formation preview when the right mouse button is pressed on the referenced plain
 /// GameObject, follows the drag direction, and hands the previewed slots to the ECS formation
-/// placement system when the button is released.
+/// placement system when the button is released. The drag line is the formation's frontage, and the
+/// drag direction decides which way the unit faces.
 /// </summary>
 [DisallowMultipleComponent]
 [RequireComponent(typeof(FormationPreviewRenderer))]
@@ -35,14 +36,6 @@ public class FormationPlacementController : MonoBehaviour
     [SerializeField] private FormationSettings settings = new FormationSettings();
 
     [Header("Facing")]
-    [Tooltip("Degrees the facing rotates per mouse-wheel notch while drawing.")]
-    [Min(1f)]
-    [SerializeField] private float facingSnapDegrees = 15f;
-
-    [Tooltip("Degrees per second the facing rotates while Q or E is held.")]
-    [Min(1f)]
-    [SerializeField] private float facingRotateSpeed = 90f;
-
     [Tooltip("Gap between the front row and the base of the facing arrow, in slot spacings.")]
     [Min(0f)]
     [SerializeField] private float facingArrowGap = 0.9f;
@@ -51,9 +44,7 @@ public class FormationPlacementController : MonoBehaviour
     private FormationPreviewRenderer previewRenderer;
     private Plane dragPlane;
     private Vector3 pressPoint;
-    private Quaternion previewRotation = Quaternion.identity;
     private Quaternion previewFacing = Quaternion.identity;
-    private float facingOffsetDegrees;
     private int layoutSlotsPerRow = 1;
     private Entity selectedFormation = Entity.Null;
     private int selectedSoldierCount;
@@ -109,7 +100,6 @@ public class FormationPlacementController : MonoBehaviour
                 return;
             }
 
-            UpdateFacingInput(mouse);
             UpdateDrag(mouse.position.ReadValue());
             return;
         }
@@ -147,7 +137,6 @@ public class FormationPlacementController : MonoBehaviour
         pressPoint = groundPoint;
         selectedFormation = formation;
         selectedSoldierCount = soldierCount;
-        facingOffsetDegrees = 0f;
         isDragging = true;
         hasPreview = false;
 
@@ -178,30 +167,6 @@ public class FormationPlacementController : MonoBehaviour
         UpdateLayout(currentPoint - pressPoint);
     }
 
-    /// <summary>
-    /// Rotates the facing arrow with the mouse wheel (discrete steps) or by holding Q / E. The
-    /// camera zoom is suppressed while dragging so the wheel is free for the facing.
-    /// </summary>
-    private void UpdateFacingInput(Mouse mouse)
-    {
-        float scroll = mouse.scroll.ReadValue().y;
-        if (!Mathf.Approximately(scroll, 0f))
-            facingOffsetDegrees += Mathf.Sign(scroll) * facingSnapDegrees;
-
-        Keyboard keyboard = Keyboard.current;
-        if (keyboard != null)
-        {
-            float direction = 0f;
-            if (keyboard.qKey.isPressed) direction -= 1f;
-            if (keyboard.eKey.isPressed) direction += 1f;
-
-            if (direction != 0f)
-                facingOffsetDegrees += direction * facingRotateSpeed * Time.deltaTime;
-        }
-
-        facingOffsetDegrees = Mathf.Repeat(facingOffsetDegrees, 360f);
-    }
-
     private void UpdateLayout(Vector3 dragVector)
     {
         if (previewRenderer == null)
@@ -219,34 +184,27 @@ public class FormationPlacementController : MonoBehaviour
         }
 
         Vector3 rowDirection = horizontalDrag / dragDistance;
-        Vector3 stackSide = GetStackSide();
 
-        if (settings.flipVertical)
-            stackSide = -stackSide;
+        // The facing is the perpendicular of the drag line: dragging to the right of the screen turns
+        // the unit away from the camera, dragging to the left turns it toward the camera.
+        Vector3 facing = Vector3.Cross(rowDirection, Vector3.up).normalized;
 
+        // Rows stack behind the front rank, so the drag line is always the formation's frontage.
         FormationLayoutResult layout = FormationLayout.Calculate(
             settings,
             pressPoint,
             rowDirection,
-            stackSide,
+            -facing,
             dragDistance,
             slotPositions,
             selectedSoldierCount);
 
         layoutSlotsPerRow = Mathf.Max(1, layout.SlotsPerRow);
-        previewRotation = Quaternion.LookRotation(rowDirection, Vector3.up);
-
-        // Rows stack away from the front of the formation, so "forward" is the opposite direction.
-        // That points the unit away from the player's camera by default.
-        Vector3 forward = Vector3.ProjectOnPlane(-stackSide, Vector3.up);
-        forward = forward.sqrMagnitude > 1e-6f ? forward.normalized : Vector3.forward;
-        forward = Quaternion.AngleAxis(facingOffsetDegrees, Vector3.up) * forward;
-
-        previewFacing = Quaternion.LookRotation(forward, Vector3.up);
+        previewFacing = Quaternion.LookRotation(facing, Vector3.up);
 
         previewRenderer.SetLayout(slotPositions);
         previewRenderer.SetDirection(
-            GetFrontRowCenter() + forward * (settings.slotSpacing * facingArrowGap),
+            GetFrontRowCenter() + facing * (settings.slotSpacing * facingArrowGap),
             previewFacing);
         previewRenderer.SetVisible(true);
         hasPreview = true;
@@ -321,7 +279,7 @@ public class FormationPlacementController : MonoBehaviour
                 buffer[i] = new FormationPlacementSlot
                 {
                     Position = FormationImperfection.Scatter(
-                        slotPositions[i], previewRotation, jitter, FormationImperfection.Hash(seed, i))
+                        slotPositions[i], previewFacing, jitter, FormationImperfection.Hash(seed, i))
                 };
             }
 
@@ -419,23 +377,6 @@ public class FormationPlacementController : MonoBehaviour
         }
 
         return false;
-    }
-
-    private Vector3 GetStackSide()
-    {
-        Camera camera = ResolveCamera();
-        if (camera != null)
-        {
-            Vector3 forward = Vector3.ProjectOnPlane(camera.transform.forward, Vector3.up);
-            if (forward.sqrMagnitude > 0.001f)
-                return forward;
-
-            Vector3 up = Vector3.ProjectOnPlane(camera.transform.up, Vector3.up);
-            if (up.sqrMagnitude > 0.001f)
-                return up;
-        }
-
-        return Vector3.forward;
     }
 
     private Camera ResolveCamera()

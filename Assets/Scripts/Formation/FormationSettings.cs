@@ -29,9 +29,6 @@ public class FormationSettings
     [Tooltip("Rows produced at maximum drag. Shorter drags create additional rows beyond this value.")]
     [Min(1)] public int maxRows = 2;
 
-    [Tooltip("Reverse the row stacking direction: rows extend toward the camera instead of away from it.")]
-    public bool flipVertical = true;
-
     [Header("Stationing")]
     [Tooltip("Maximum distance, in world units, each soldier may drift from its slot once it is actually stationed. The drag preview keeps exact slot positions.")]
     [Min(0f)] public float stationPositionJitter = 0.3f;

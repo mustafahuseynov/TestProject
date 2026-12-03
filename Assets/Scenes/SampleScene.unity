@@ -277,7 +277,6 @@ MonoBehaviour:
   minHeight: 1
   maxHeight: 40
   rotationSpeed: 0.2
-  formationPlacement: {fileID: 1391424037}
 --- !u!1 &410087039
 GameObject:
   m_ObjectHideFlags: 0
@@ -728,10 +727,7 @@ MonoBehaviour:
     slotSpacing: 1
     maxFormationWidth: 99
     maxRows: 2
-    flipVertical: 1
     stationPositionJitter: 0.15
-  facingSnapDegrees: 15
-  facingRotateSpeed: 90
   facingArrowGap: 0.9
 --- !u!114 &1391424038
 MonoBehaviour:

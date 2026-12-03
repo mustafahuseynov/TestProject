@@ -93,8 +93,8 @@ public class GameModeController : MonoBehaviour
             hasCachedMode = true;
             cachedMode = mode;
             modeLabel = mode == GameMode.Battle
-                ? "MODE: BATTLE\n[Tab] switch to Deployment  |  Right-drag to march  |  Wheel / Q / E to face"
-                : "MODE: DEPLOYMENT\n[Tab] switch to Battle  |  Right-drag to place  |  Wheel / Q / E to face";
+                ? "MODE: BATTLE\n[Tab] switch to Deployment  |  Right-drag to march"
+                : "MODE: DEPLOYMENT\n[Tab] switch to Battle  |  Right-drag to place";
         }
 
         if (statsRefreshTimer <= 0f)
