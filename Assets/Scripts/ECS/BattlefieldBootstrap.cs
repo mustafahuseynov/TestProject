@@ -17,8 +17,8 @@ using UnityEngine.Rendering;
 public class BattlefieldBootstrap : MonoBehaviour
 {
     [Header("Formations")]
-    [Tooltip("Number of formations created at startup.")]
-    [SerializeField] private int formationCount = 2;
+    [Tooltip("Number of formations created at startup. At most 200 soldiers per formation.")]
+    [SerializeField] private int formationCount = 50;
 
     [Tooltip("Soldiers per formation. Each soldier is one entity.")]
     [SerializeField] private int soldiersPerFormation = 200;
@@ -34,6 +34,13 @@ public class BattlefieldBootstrap : MonoBehaviour
 
     [Tooltip("Distance between formation centers along +Z.")]
     [SerializeField] private float formationDepthGap = 18f;
+
+    [Tooltip("Formations per row. 1 keeps them in a single line along +Z.")]
+    [Min(1)]
+    [SerializeField] private int formationColumns = 5;
+
+    [Tooltip("Distance between formation centers along +X when formations wrap into rows.")]
+    [SerializeField] private float formationColumnGap = 18f;
 
     [Tooltip("Maximum distance, in world units, each soldier may drift from its spawn slot so the initial formation does not look machine-perfect.")]
     [Min(0f)]
@@ -60,10 +67,14 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Highlight ring color drawn under selected soldiers. Alpha controls its opacity when selected.")]
     [SerializeField] private Color ringColor = new Color(1f, 0.85f, 0.35f, 0.6f);
 
+    [Header("Soldier Models")]
+    [Tooltip("Optional baked soldier model library. When empty, soldiers render as procedural capsules.")]
+    [SerializeField] private SoldierModelLibrary soldierModels;
+
     [Header("Battle Movement")]
-    [Tooltip("Walking speed in meters per second while marching to a formation slot.")]
+    [Tooltip("Walking speed in meters per second while marching to a formation slot. Match this to the baked walk clip so feet do not slide.")]
     [Min(0.1f)]
-    [SerializeField] private float battleMoveSpeed = 6f;
+    [SerializeField] private float battleMoveSpeed = 1.5f;
 
     [Tooltip("How quickly soldiers turn toward their travel direction.")]
     [Min(0.1f)]
@@ -91,6 +102,7 @@ public class BattlefieldBootstrap : MonoBehaviour
 
     private const float RingHeight = 0.02f;
     private const int PathCapacity = 256;
+    private const int MaxSoldiersPerFormation = 200;
 
     private void Awake()
     {
@@ -112,8 +124,7 @@ public class BattlefieldBootstrap : MonoBehaviour
         soldierHeight = Mathf.Max(soldierRadius * 2f, soldierHeight);
         slotSpacing = Mathf.Max(0.05f, slotSpacing);
         stationPositionJitter = Mathf.Max(0f, stationPositionJitter);
-
-        CreateGlobals(entityManager);
+        soldiersPerFormation = Mathf.Clamp(soldiersPerFormation, 1, MaxSoldiersPerFormation);
 
         Mesh soldierMesh = CreateCapsuleMesh(soldierRadius / soldierHeight, 12, 6);
         Mesh ringMesh = CreateRingMesh(soldierRadius * 1.2f, soldierRadius * 1.45f, 40);
@@ -122,15 +133,39 @@ public class BattlefieldBootstrap : MonoBehaviour
         if (bodyMaterial == null || ringMaterial == null)
             return;
 
-        var renderMeshArray = new RenderMeshArray(
-            new[] { bodyMaterial, ringMaterial },
-            new[] { soldierMesh, ringMesh });
+        SoldierRenderSetup renderSetup = SoldierRenderBuilder.Build(
+            soldierModels,
+            soldierHeight,
+            soldierRadius,
+            soldierMesh,
+            bodyMaterial,
+            ringMesh,
+            ringMaterial);
 
-        MaterialMeshInfo soldierMeshInfo = MaterialMeshInfo.FromRenderMeshArrayIndices(0, 0);
-        MaterialMeshInfo ringMeshInfo = MaterialMeshInfo.FromRenderMeshArrayIndices(1, 1);
+        RenderMeshArray renderMeshArray = renderSetup.RenderMeshArray;
+        MaterialMeshInfo soldierMeshInfo = renderSetup.SoldierMeshInfo;
+        MaterialMeshInfo ringMeshInfo = renderSetup.RingMeshInfo;
         var renderDescription = new RenderMeshDescription(ShadowCastingMode.On, receiveShadows: true);
 
-        EntityArchetype soldierArchetype = entityManager.CreateArchetype(
+        Entity globals = CreateGlobals(entityManager, renderSetup.UsingModel);
+
+        SoldierClipElement[] clipSnapshot = null;
+        SoldierAnimationClips clipTable = default;
+        if (renderSetup.UsingModel)
+        {
+            SoldierAnimationSetup.BuildClipTable(entityManager, globals, soldierModels.Get(0));
+            clipTable = entityManager.GetComponentData<SoldierAnimationClips>(globals);
+
+            // Snapshot the clip table: the spawn loop performs structural changes, which invalidate
+            // any buffer handle obtained here.
+            DynamicBuffer<SoldierClipElement> clipBuffer = entityManager.GetBuffer<SoldierClipElement>(globals);
+            clipSnapshot = new SoldierClipElement[clipBuffer.Length];
+            for (int clipIndex = 0; clipIndex < clipBuffer.Length; clipIndex++)
+                clipSnapshot[clipIndex] = clipBuffer[clipIndex];
+        }
+
+        var soldierComponentTypes = new List<ComponentType>
+        {
             typeof(LocalTransform),
             typeof(SoldierTag),
             typeof(SoldierVisualData),
@@ -139,7 +174,28 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(SoldierMoving),
             typeof(SoldierRingLink),
             typeof(PathWaypoint),
-            typeof(URPMaterialPropertyBaseColor));
+            typeof(URPMaterialPropertyBaseColor)
+        };
+
+        if (renderSetup.UsingModel)
+        {
+            soldierComponentTypes.Add(typeof(SoldierAnimation));
+            soldierComponentTypes.Add(typeof(VatClipA));
+            soldierComponentTypes.Add(typeof(VatClipB));
+            soldierComponentTypes.Add(typeof(VatTime));
+
+            // Entities Graphics 6.6 writes MeshLodInfoComponent for meshes with LODs but never adds
+            // it first; the internal type has to exist on the archetype or spawning throws.
+            if (renderSetup.SoldierMeshLodCount > 1)
+            {
+                if (SoldierRenderBuilder.TryGetMeshLodInfoComponentType(out ComponentType meshLodInfoComponent))
+                    soldierComponentTypes.Add(meshLodInfoComponent);
+                else
+                    Debug.LogError("Soldier mesh has LODs but MeshLodInfoComponent could not be resolved; soldier spawn will fail.");
+            }
+        }
+
+        EntityArchetype soldierArchetype = entityManager.CreateArchetype(soldierComponentTypes.ToArray());
 
         EntityArchetype ringArchetype = entityManager.CreateArchetype(
             typeof(LocalTransform),
@@ -151,6 +207,7 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(FormationSelected));
 
         float4 ringHiddenColor = new float4(ToFloat4(ringColor).xyz, 0f);
+        int formationColumnCount = Mathf.Max(1, formationColumns);
 
         for (int formationIndex = 0; formationIndex < formationCount; formationIndex++)
         {
@@ -164,7 +221,10 @@ public class BattlefieldBootstrap : MonoBehaviour
             });
             entityManager.SetComponentEnabled<FormationSelected>(formation, false);
 
-            var center = (float3)(firstFormationPosition + new Vector3(0f, 0f, formationIndex * formationDepthGap));
+            var center = (float3)(firstFormationPosition + new Vector3(
+                (formationIndex % formationColumnCount - (formationColumnCount - 1) * 0.5f) * formationColumnGap,
+                0f,
+                formationIndex / formationColumnCount * formationDepthGap));
 
             using (var soldiers = new NativeArray<Entity>(soldiersPerFormation, Allocator.Temp))
             using (var rings = new NativeArray<Entity>(soldiersPerFormation, Allocator.Temp))
@@ -182,11 +242,11 @@ public class BattlefieldBootstrap : MonoBehaviour
                         FormationImperfection.Hash((uint)(formationIndex + 1), slot));
 
                     entityManager.SetComponentData(soldiers[slot], LocalTransform.FromPositionRotationScale(
-                        position, quaternion.identity, soldierHeight));
+                        position, quaternion.identity, renderSetup.VisualScale));
                     entityManager.SetComponentData(soldiers[slot], new SoldierVisualData
                     {
-                        Radius = soldierRadius,
-                        Height = soldierHeight
+                        Radius = renderSetup.VisualRadius,
+                        Height = renderSetup.VisualHeight
                     });
                     entityManager.SetComponentData(soldiers[slot], new FormationMember
                     {
@@ -203,6 +263,17 @@ public class BattlefieldBootstrap : MonoBehaviour
                     });
                     entityManager.SetComponentEnabled<SoldierMoving>(soldiers[slot], false);
                     entityManager.SetComponentData(soldiers[slot], new SoldierRingLink { Ring = rings[slot] });
+
+                    if (renderSetup.UsingModel)
+                    {
+                        SoldierAnimationSetup.Initialize(
+                            entityManager,
+                            soldiers[slot],
+                            clipTable,
+                            clipSnapshot,
+                            battleMoveSpeed,
+                            (uint)(formationIndex * 73856093 + slot * 19349663 + 1));
+                    }
 
                     // Reserve the path buffer once so confirming a battle placement never reallocates.
                     DynamicBuffer<PathWaypoint> path = entityManager.GetBuffer<PathWaypoint>(soldiers[slot]);
@@ -238,9 +309,10 @@ public class BattlefieldBootstrap : MonoBehaviour
         }
     }
 
-    private void CreateGlobals(EntityManager entityManager)
+    private Entity CreateGlobals(EntityManager entityManager, bool animated)
     {
-        EntityArchetype globalsArchetype = entityManager.CreateArchetype(
+        var componentTypes = new List<ComponentType>
+        {
             typeof(FormationSelectionState),
             typeof(FormationSelectionInput),
             typeof(FormationVisualStyle),
@@ -248,7 +320,16 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(FormationPlacementSlot),
             typeof(GameModeState),
             typeof(BattleMoveRequest),
-            typeof(FormationBattleSettings));
+            typeof(FormationBattleSettings)
+        };
+
+        if (animated)
+        {
+            componentTypes.Add(typeof(SoldierAnimationClips));
+            componentTypes.Add(typeof(SoldierClipElement));
+        }
+
+        EntityArchetype globalsArchetype = entityManager.CreateArchetype(componentTypes.ToArray());
 
         Entity globals = entityManager.CreateEntity(globalsArchetype);
         entityManager.SetComponentData(globals, new FormationVisualStyle
@@ -278,6 +359,8 @@ public class BattlefieldBootstrap : MonoBehaviour
 
         // Reserve the preview buffer once so placing a formation never reallocates.
         entityManager.GetBuffer<FormationPlacementSlot>(globals).ResizeUninitialized(soldiersPerFormation);
+
+        return globals;
     }
 
     private float3 GetInitialSlotPosition(float3 center, int slot)

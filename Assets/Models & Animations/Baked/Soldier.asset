@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8672359a5caa6ba4d9637421556335e0, type: 3}
+  m_Name: Soldier
+  m_EditorClassIdentifier: Assembly-CSharp::SoldierModelSet
+  mesh: {fileID: 4300000, guid: a64b39e6fdfdd764196fb40592c56def, type: 2}
+  materials:
+  - {fileID: 2100000, guid: 049d041ef2fe5d84299b9f3370f91d3a, type: 2}
+  - {fileID: 2100000, guid: 8d9fb68601d582a49af050872c95c89a, type: 2}
+  material: {fileID: 0}
+  clips:
+  - Name: Idle
+    StartRow: 0
+    FrameCount: 125
+    Fps: 15
+    Loop: 1
+    ReferenceSpeed: 0
+  - Name: Walking
+    StartRow: 125
+    FrameCount: 31
+    Fps: 30
+    Loop: 1
+    ReferenceSpeed: 1.5
+  idleClipIndex: 0
+  walkClipIndex: 1
+  modelHeight: 1.7985059

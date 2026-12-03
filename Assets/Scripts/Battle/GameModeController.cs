@@ -16,9 +16,19 @@ public class GameModeController : MonoBehaviour
     [Header("Overlay")]
     [SerializeField] private Vector2 overlayOffset = new Vector2(10f, 10f);
     [SerializeField] private Vector2 overlaySize = new Vector2(380f, 54f);
+    [SerializeField] private Vector2 statsSize = new Vector2(380f, 44f);
+
+    private float smoothedFrameMs;
+    private float statsRefreshTimer;
+    private int soldierCount;
+    private EntityQuery soldierCountQuery;
+    private bool soldierQueryCreated;
 
     private void Update()
     {
+        smoothedFrameMs = Mathf.Lerp(smoothedFrameMs, Time.unscaledDeltaTime * 1000f, 0.1f);
+        statsRefreshTimer -= Time.unscaledDeltaTime;
+
         Keyboard keyboard = Keyboard.current;
         if (keyboard == null)
             return;
@@ -61,5 +71,25 @@ public class GameModeController : MonoBehaviour
             : "MODE: DEPLOYMENT\n[Tab] switch to Battle  |  Right-drag a selected formation to place";
 
         GUI.Box(new Rect(overlayOffset.x, overlayOffset.y, overlaySize.x, overlaySize.y), label);
+        RefreshCrowdStats(entityManager);
+        GUI.Box(
+            new Rect(overlayOffset.x, overlayOffset.y + overlaySize.y + 6f, statsSize.x, statsSize.y),
+            $"SOLDIERS: {soldierCount}\nFRAME: {smoothedFrameMs:0.0} ms ({1000f / Mathf.Max(0.0001f, smoothedFrameMs):0} FPS)");
+    }
+
+    private void RefreshCrowdStats(EntityManager entityManager)
+    {
+        if (statsRefreshTimer > 0f)
+            return;
+
+        statsRefreshTimer = 0.5f;
+
+        if (!soldierQueryCreated)
+        {
+            soldierCountQuery = entityManager.CreateEntityQuery(ComponentType.ReadOnly<SoldierTag>());
+            soldierQueryCreated = true;
+        }
+
+        soldierCount = soldierCountQuery.CalculateEntityCount();
     }
 }
