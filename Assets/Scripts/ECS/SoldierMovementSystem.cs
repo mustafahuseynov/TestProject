@@ -1,43 +1,68 @@
+using Unity.Burst;
 using Unity.Collections;
 using Unity.Entities;
+using Unity.Jobs;
 using Unity.Mathematics;
 using Unity.Transforms;
 
 /// <summary>
 /// Steers marching soldiers along their precomputed paths. Separation keeps soldiers from
-/// overlapping (idle soldiers are included as obstacles too), grid sliding keeps them out of
-/// obstacles, and the ring entities follow their soldier. Only soldiers with the enabled
-/// <see cref="SoldierMoving"/> flag are processed, so settled formations cost nothing. Every
-/// soldier's position is snapshotted first so all movers steer against the same neighbour state.
+/// overlapping (idle soldiers are included as obstacles too) and grid sliding keeps them out of
+/// obstacles. The per-frame work is fully Burst compiled: gathering positions, building the
+/// neighbour hash and steering run as jobs, and ring transforms are written through a lookup instead
+/// of EntityManager calls. Only soldiers with the enabled <see cref="SoldierMoving"/> flag steer.
 /// </summary>
 [UpdateInGroup(typeof(SimulationSystemGroup))]
 [UpdateAfter(typeof(BattlePathAssignmentSystem))]
 public partial struct SoldierMovementSystem : ISystem
 {
+    /// <summary>A formation ring that must follow the soldier standing in it.</summary>
+    internal struct RingUpdate
+    {
+        public Entity Entity;
+        public float3 Position;
+    }
+
     private const float NeighborCellSize = 2f;
     private const int MaxSeparationNeighbors = 8;
 
+    private NativeArray<float3> soldierPositions;
+    private NativeArray<int> gatherCounters;
     private NativeParallelMultiHashMap<int, int> neighborHash;
-    private NativeList<float3> soldierPositions;
     private NativeList<Entity> arrived;
+    private NativeList<Entity> stuck;
+    private NativeList<RingUpdate> ringUpdates;
+
     private PathfinderScratch recalcScratch;
+    private EntityQuery allSoldiersQuery;
     private EntityQuery navigationQuery;
 
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<FormationBattleSettings>();
-        neighborHash = new NativeParallelMultiHashMap<int, int>(4096, Allocator.Persistent);
-        soldierPositions = new NativeList<float3>(1024, Allocator.Persistent);
-        arrived = new NativeList<Entity>(256, Allocator.Persistent);
-        recalcScratch = default;
+
+        allSoldiersQuery = state.GetEntityQuery(
+            ComponentType.ReadOnly<LocalTransform>(),
+            ComponentType.ReadOnly<SoldierTag>());
         navigationQuery = state.GetEntityQuery(ComponentType.ReadOnly<NavigationGrid>());
+
+        soldierPositions = new NativeArray<float3>(64, Allocator.Persistent);
+        gatherCounters = new NativeArray<int>(2, Allocator.Persistent);
+        neighborHash = new NativeParallelMultiHashMap<int, int>(1024, Allocator.Persistent);
+        arrived = new NativeList<Entity>(64, Allocator.Persistent);
+        stuck = new NativeList<Entity>(64, Allocator.Persistent);
+        ringUpdates = new NativeList<RingUpdate>(64, Allocator.Persistent);
+        recalcScratch = default;
     }
 
     public void OnDestroy(ref SystemState state)
     {
-        if (neighborHash.IsCreated) neighborHash.Dispose();
         if (soldierPositions.IsCreated) soldierPositions.Dispose();
+        if (gatherCounters.IsCreated) gatherCounters.Dispose();
+        if (neighborHash.IsCreated) neighborHash.Dispose();
         if (arrived.IsCreated) arrived.Dispose();
+        if (stuck.IsCreated) stuck.Dispose();
+        if (ringUpdates.IsCreated) ringUpdates.Dispose();
         recalcScratch.Dispose();
     }
 
@@ -47,22 +72,13 @@ public partial struct SoldierMovementSystem : ISystem
         if (deltaTime <= 0f)
             return;
 
-        int movingCount = 0;
-        foreach (var _ in SystemAPI.Query<RefRO<SoldierMovement>>().WithAll<SoldierMoving>())
-            movingCount++;
-
-        if (movingCount == 0)
+        int soldierCount = allSoldiersQuery.CalculateEntityCount();
+        if (soldierCount == 0)
             return;
 
+        EnsureCapacity(soldierCount);
+
         FormationBattleSettings settings = SystemAPI.GetSingleton<FormationBattleSettings>();
-        EntityManager entityManager = state.EntityManager;
-
-        // Snapshot every soldier so movers also avoid formations that are standing still.
-        soldierPositions.Clear();
-        foreach (var transform in SystemAPI.Query<RefRO<LocalTransform>>().WithAll<SoldierTag>())
-            soldierPositions.Add(transform.ValueRO.Position);
-
-        BuildNeighborHash(soldierPositions.Length);
 
         bool hasGrid = false;
         NavigationGrid navigation = default;
@@ -72,136 +88,96 @@ public partial struct SoldierMovementSystem : ISystem
             hasGrid = navigation.Blob.IsCreated;
         }
 
+        gatherCounters[0] = 0;
+        gatherCounters[1] = 0;
         arrived.Clear();
+        stuck.Clear();
+        ringUpdates.Clear();
+        neighborHash.Clear();
 
-        foreach (var (transform, movement, ringLink, entity) in
-                 SystemAPI.Query<RefRW<LocalTransform>, RefRW<SoldierMovement>, RefRO<SoldierRingLink>>()
-                     .WithAll<SoldierMoving>()
-                     .WithEntityAccess())
+        JobHandle gatherHandle = new GatherPositionsJob
         {
-            float3 position = transform.ValueRO.Position;
+            Positions = soldierPositions,
+            Counter = gatherCounters
+        }.Schedule(state.Dependency);
 
-            ref SoldierMovement move = ref movement.ValueRW;
-            if (move.Speed <= 0f)
-                move.Speed = settings.MoveSpeed;
+        JobHandle hashHandle = new BuildNeighborHashJob
+        {
+            Positions = soldierPositions,
+            Count = soldierCount,
+            Hash = neighborHash.AsParallelWriter()
+        }.Schedule(soldierCount, 64, gatherHandle);
 
-            DynamicBuffer<PathWaypoint> path = entityManager.GetBuffer<PathWaypoint>(entity);
+        JobHandle steerHandle = new SteerSoldiersJob
+        {
+            Positions = soldierPositions,
+            NeighborHash = neighborHash,
+            MovingLookup = SystemAPI.GetComponentLookup<SoldierMoving>(true),
+            Paths = SystemAPI.GetBufferLookup<PathWaypoint>(false),
+            Settings = settings,
+            HasGrid = hasGrid,
+            Grid = navigation.Blob,
+            DeltaTime = deltaTime,
+            Arrived = arrived.AsParallelWriter(),
+            Stuck = stuck.AsParallelWriter(),
+            Rings = ringUpdates.AsParallelWriter()
+        }.ScheduleParallel(hashHandle);
 
-            // Skip waypoints we already stand on.
-            while (move.WaypointIndex < path.Length)
-            {
-                float3 delta = path[move.WaypointIndex].Position - position;
-                delta.y = 0f;
-                if (math.lengthsq(delta) > settings.WaypointTolerance * settings.WaypointTolerance)
-                    break;
+        steerHandle.Complete();
+        state.Dependency = steerHandle;
 
-                move.WaypointIndex++;
-            }
+        ApplyRingTransforms(ref state);
+        ApplyArrivals(ref state);
+        ApplyStuckRecalculations(ref state, navigation, hasGrid);
+    }
 
-            bool onFinalWaypoint = move.WaypointIndex >= path.Length;
-            float3 steerTarget = onFinalWaypoint ? move.Target : path[move.WaypointIndex].Position;
-            float3 toSteer = steerTarget - position;
-            toSteer.y = 0f;
-            float steerDistance = math.length(toSteer);
+    private void EnsureCapacity(int soldierCount)
+    {
+        if (!soldierPositions.IsCreated || soldierPositions.Length < soldierCount)
+        {
+            if (soldierPositions.IsCreated)
+                soldierPositions.Dispose();
 
-            float3 toTarget = move.Target - position;
-            toTarget.y = 0f;
-            float targetDistance = math.length(toTarget);
-
-            float3 newPosition = position;
-
-            if (steerDistance > 1e-4f && targetDistance > 0f)
-            {
-                float3 desiredDirection = toSteer / steerDistance;
-                float3 separation = ComputeSeparation(position, settings.SeparationRadius);
-                float3 steering = desiredDirection + separation * settings.SeparationWeight;
-                steering.y = 0f;
-
-                float steeringLength = math.length(steering);
-                if (steeringLength > 1e-4f)
-                    steering /= steeringLength;
-
-                float step = settings.MoveSpeed * deltaTime;
-                if (onFinalWaypoint)
-                    step = math.min(step, steerDistance);
-
-                float3 candidate = position + steering * step;
-
-                if (hasGrid)
-                {
-                    ref NavigationGridBlob grid = ref navigation.Blob.Value;
-                    candidate = ResolveMove(ref grid, position, candidate);
-                    float groundHeight = FormationPathfinder.SampleHeight(ref grid, candidate);
-                    candidate.y = math.lerp(position.y, groundHeight, 0.5f);
-                }
-                else
-                {
-                    candidate.y = math.lerp(position.y, move.Target.y, 0.25f);
-                }
-
-                float movedSqr = math.lengthsq(new float3(
-                    candidate.x - position.x, 0f, candidate.z - position.z));
-                float expected = step * 0.25f;
-                if (movedSqr < expected * expected && targetDistance > settings.ArriveDistance * 2f)
-                    move.StuckTime += deltaTime;
-                else
-                    move.StuckTime = 0f;
-
-                newPosition = candidate;
-            }
-
-            bool arrivedNow = onFinalWaypoint && targetDistance <= settings.ArriveDistance;
-
-            if (arrivedNow)
-            {
-                newPosition = move.Target;
-                move.WaypointIndex = 0;
-                arrived.Add(entity);
-            }
-            else if (move.StuckTime >= settings.StuckTimeLimit &&
-                     targetDistance > settings.ArriveDistance * 2f &&
-                     hasGrid)
-            {
-                ref NavigationGridBlob grid = ref navigation.Blob.Value;
-                if (FormationPathfinder.TryFindPathAlloc(
-                        ref grid, newPosition, move.Target, ref recalcScratch, out int waypointCount)
-                    && waypointCount > 0)
-                {
-                    path.Clear();
-                    for (int i = 0; i < waypointCount; i++)
-                        path.Add(new PathWaypoint { Position = recalcScratch.Result[i] });
-                    move.WaypointIndex = 0;
-                }
-
-                move.StuckTime = 0f;
-            }
-
-            if (!arrivedNow)
-            {
-                float3 facing = newPosition - position;
-                facing.y = 0f;
-                if (math.lengthsq(facing) > 1e-6f)
-                {
-                    quaternion targetRotation = quaternion.LookRotationSafe(facing, math.up());
-                    float turn = math.saturate(settings.TurnSpeed * deltaTime);
-                    transform.ValueRW.Rotation = math.slerp(
-                        transform.ValueRO.Rotation, targetRotation, turn);
-                }
-            }
-
-            transform.ValueRW.Position = newPosition;
-            move.NextWaypoint = arrivedNow ? move.Target : steerTarget;
-
-            Entity ring = ringLink.ValueRO.Ring;
-            if (ring != Entity.Null && entityManager.Exists(ring))
-            {
-                LocalTransform ringTransform = entityManager.GetComponentData<LocalTransform>(ring);
-                ringTransform.Position = newPosition;
-                entityManager.SetComponentData(ring, ringTransform);
-            }
+            soldierPositions = new NativeArray<float3>(math.max(soldierCount, 64), Allocator.Persistent);
         }
 
-        // Enabling / disabling the movement flag changes query matching, so settle after iterating.
+        if (neighborHash.Capacity < soldierCount)
+        {
+            neighborHash.Dispose();
+            neighborHash = new NativeParallelMultiHashMap<int, int>(
+                math.max(soldierCount * 2, 1024), Allocator.Persistent);
+        }
+
+        if (arrived.Capacity < soldierCount) arrived.Capacity = soldierCount;
+        if (stuck.Capacity < soldierCount) stuck.Capacity = soldierCount;
+        if (ringUpdates.Capacity < soldierCount) ringUpdates.Capacity = soldierCount;
+    }
+
+    private void ApplyRingTransforms(ref SystemState state)
+    {
+        if (ringUpdates.Length == 0)
+            return;
+
+        ComponentLookup<LocalTransform> transforms = state.GetComponentLookup<LocalTransform>();
+        EntityManager entityManager = state.EntityManager;
+
+        for (int i = 0; i < ringUpdates.Length; i++)
+        {
+            RingUpdate update = ringUpdates[i];
+            Entity ring = update.Entity;
+            if (!entityManager.Exists(ring) || !transforms.HasComponent(ring))
+                continue;
+
+            LocalTransform ringTransform = transforms[ring];
+            ringTransform.Position = update.Position;
+            transforms[ring] = ringTransform;
+        }
+    }
+
+    private void ApplyArrivals(ref SystemState state)
+    {
+        EntityManager entityManager = state.EntityManager;
+
         for (int i = 0; i < arrived.Length; i++)
         {
             Entity entity = arrived[i];
@@ -213,55 +189,259 @@ public partial struct SoldierMovementSystem : ISystem
         }
     }
 
-    private void BuildNeighborHash(int count)
+    private void ApplyStuckRecalculations(ref SystemState state, NavigationGrid navigation, bool hasGrid)
     {
-        if (neighborHash.Capacity < count)
+        if (stuck.Length == 0 || !hasGrid)
+            return;
+
+        EntityManager entityManager = state.EntityManager;
+        ref NavigationGridBlob grid = ref navigation.Blob.Value;
+
+        for (int i = 0; i < stuck.Length; i++)
         {
-            neighborHash.Dispose();
-            neighborHash = new NativeParallelMultiHashMap<int, int>(
-                math.max(count * 2, 1024), Allocator.Persistent);
+            Entity entity = stuck[i];
+            if (!entityManager.Exists(entity))
+                continue;
+
+            LocalTransform transform = entityManager.GetComponentData<LocalTransform>(entity);
+            SoldierMovement movement = entityManager.GetComponentData<SoldierMovement>(entity);
+
+            if (!FormationPathfinder.TryFindPathAlloc(
+                    ref grid, transform.Position, movement.Target, ref recalcScratch, out int waypointCount) ||
+                waypointCount <= 0)
+                continue;
+
+            DynamicBuffer<PathWaypoint> path = entityManager.GetBuffer<PathWaypoint>(entity);
+            path.Clear();
+            for (int waypoint = 0; waypoint < waypointCount; waypoint++)
+                path.Add(new PathWaypoint { Position = recalcScratch.Result[waypoint] });
+
+            movement.WaypointIndex = 0;
+            entityManager.SetComponentData(entity, movement);
         }
-
-        neighborHash.Clear();
-
-        for (int i = 0; i < count; i++)
-            neighborHash.Add(CellHash(soldierPositions[i]), i);
     }
 
-    private float3 ComputeSeparation(float3 position, float radius)
+    [BurstCompile]
+    [WithAll(typeof(SoldierTag))]
+    private partial struct GatherPositionsJob : IJobEntity
     {
-        float3 sum = float3.zero;
-        int neighbors = 0;
+        public NativeArray<float3> Positions;
+        public NativeArray<int> Counter;
 
-        int cellX = (int)math.floor(position.x / NeighborCellSize);
-        int cellZ = (int)math.floor(position.z / NeighborCellSize);
-        float radiusSqr = radius * radius;
-
-        for (int dz = -1; dz <= 1; dz++)
+        private void Execute(in LocalTransform transform)
         {
-            for (int dx = -1; dx <= 1; dx++)
+            int index = Counter[0];
+            if (index >= Positions.Length)
+                return;
+
+            Positions[index] = transform.Position;
+            Counter[0] = index + 1;
+        }
+    }
+
+    [BurstCompile]
+    private struct BuildNeighborHashJob : IJobParallelFor
+    {
+        [ReadOnly] public NativeArray<float3> Positions;
+        public int Count;
+        public NativeParallelMultiHashMap<int, int>.ParallelWriter Hash;
+
+        public void Execute(int index)
+        {
+            if (index >= Count)
+                return;
+
+            Hash.Add(CellHash(Positions[index]), index);
+        }
+    }
+
+    [BurstCompile]
+    private partial struct SteerSoldiersJob : IJobEntity
+    {
+        [ReadOnly] public NativeArray<float3> Positions;
+        [ReadOnly] public NativeParallelMultiHashMap<int, int> NeighborHash;
+        [ReadOnly] public ComponentLookup<SoldierMoving> MovingLookup;
+        [ReadOnly] public BufferLookup<PathWaypoint> Paths;
+        public FormationBattleSettings Settings;
+        public bool HasGrid;
+        public BlobAssetReference<NavigationGridBlob> Grid;
+        public float DeltaTime;
+
+        public NativeList<Entity>.ParallelWriter Arrived;
+        public NativeList<Entity>.ParallelWriter Stuck;
+        public NativeList<RingUpdate>.ParallelWriter Rings;
+
+        private void Execute(Entity entity, ref LocalTransform transform, ref SoldierMovement movement, in SoldierRingLink ringLink)
+        {
+            if (!MovingLookup.HasComponent(entity) || !MovingLookup.IsComponentEnabled(entity))
+                return;
+
+            float3 position = transform.Position;
+
+            if (movement.Speed <= 0f)
+                movement.Speed = Settings.MoveSpeed;
+
+            DynamicBuffer<PathWaypoint> path = Paths[entity];
+
+            // Skip waypoints we already stand on.
+            while (movement.WaypointIndex < path.Length)
             {
-                int key = HashCell(cellX + dx, cellZ + dz);
-                foreach (int other in neighborHash.GetValuesForKey(key))
+                float3 delta = path[movement.WaypointIndex].Position - position;
+                delta.y = 0f;
+                if (math.lengthsq(delta) > Settings.WaypointTolerance * Settings.WaypointTolerance)
+                    break;
+
+                movement.WaypointIndex++;
+            }
+
+            bool onFinalWaypoint = movement.WaypointIndex >= path.Length;
+            float3 steerTarget = onFinalWaypoint ? movement.Target : path[movement.WaypointIndex].Position;
+            float3 toSteer = steerTarget - position;
+            toSteer.y = 0f;
+            float steerDistance = math.length(toSteer);
+
+            float3 toTarget = movement.Target - position;
+            toTarget.y = 0f;
+            float targetDistance = math.length(toTarget);
+
+            float3 newPosition = position;
+
+            if (steerDistance > 1e-4f && targetDistance > 0f)
+            {
+                float3 desiredDirection = toSteer / steerDistance;
+                float3 separation = ComputeSeparation(position, Settings.SeparationRadius);
+                float3 steering = desiredDirection + separation * Settings.SeparationWeight;
+                steering.y = 0f;
+
+                float steeringLength = math.length(steering);
+                if (steeringLength > 1e-4f)
+                    steering /= steeringLength;
+
+                float step = Settings.MoveSpeed * DeltaTime;
+                if (onFinalWaypoint)
+                    step = math.min(step, steerDistance);
+
+                float3 candidate = position + steering * step;
+
+                if (HasGrid)
                 {
-                    float3 offset = position - soldierPositions[other];
-                    offset.y = 0f;
-                    float distanceSqr = math.lengthsq(offset);
-
-                    // Zero distance is the soldier itself (or an exact overlap) and needs no push.
-                    if (distanceSqr < 1e-6f || distanceSqr >= radiusSqr)
-                        continue;
-
-                    float distance = math.sqrt(distanceSqr);
-                    sum += (offset / distance) * (1f - distance / radius);
-
-                    if (++neighbors >= MaxSeparationNeighbors)
-                        return sum / neighbors;
+                    ref NavigationGridBlob grid = ref Grid.Value;
+                    candidate = ResolveMove(ref grid, position, candidate);
+                    float groundHeight = FormationPathfinder.SampleHeight(ref grid, candidate);
+                    candidate.y = math.lerp(position.y, groundHeight, 0.5f);
                 }
+                else
+                {
+                    candidate.y = math.lerp(position.y, movement.Target.y, 0.25f);
+                }
+
+                float movedSqr = math.lengthsq(new float3(
+                    candidate.x - position.x, 0f, candidate.z - position.z));
+                float expected = step * 0.25f;
+                if (movedSqr < expected * expected && targetDistance > Settings.ArriveDistance * 2f)
+                    movement.StuckTime += DeltaTime;
+                else
+                    movement.StuckTime = 0f;
+
+                newPosition = candidate;
+            }
+
+            bool arrivedNow = onFinalWaypoint && targetDistance <= Settings.ArriveDistance;
+
+            if (arrivedNow)
+            {
+                newPosition = movement.Target;
+                movement.WaypointIndex = 0;
+                Arrived.AddNoResize(entity);
+            }
+            else if (movement.StuckTime >= Settings.StuckTimeLimit &&
+                     targetDistance > Settings.ArriveDistance * 2f &&
+                     HasGrid)
+            {
+                Stuck.AddNoResize(entity);
+                movement.StuckTime = 0f;
+            }
+
+            if (!arrivedNow)
+            {
+                float3 facing = newPosition - position;
+                facing.y = 0f;
+                if (math.lengthsq(facing) > 1e-6f)
+                {
+                    quaternion targetRotation = quaternion.LookRotationSafe(facing, math.up());
+                    float turn = math.saturate(Settings.TurnSpeed * DeltaTime);
+                    transform.Rotation = math.slerp(transform.Rotation, targetRotation, turn);
+                }
+            }
+
+            transform.Position = newPosition;
+            movement.NextWaypoint = arrivedNow ? movement.Target : steerTarget;
+
+            Entity ring = ringLink.Ring;
+            if (ring != Entity.Null)
+            {
+                Rings.AddNoResize(new RingUpdate { Entity = ring, Position = newPosition });
             }
         }
 
-        return neighbors > 0 ? sum / neighbors : float3.zero;
+        private float3 ComputeSeparation(float3 position, float radius)
+        {
+            float3 sum = float3.zero;
+            int neighbors = 0;
+
+            int cellX = (int)math.floor(position.x / NeighborCellSize);
+            int cellZ = (int)math.floor(position.z / NeighborCellSize);
+            float radiusSqr = radius * radius;
+
+            for (int dz = -1; dz <= 1; dz++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int key = HashCell(cellX + dx, cellZ + dz);
+                    foreach (int other in NeighborHash.GetValuesForKey(key))
+                    {
+                        float3 offset = position - Positions[other];
+                        offset.y = 0f;
+                        float distanceSqr = math.lengthsq(offset);
+
+                        // Zero distance is the soldier itself (or an exact overlap) and needs no push.
+                        if (distanceSqr < 1e-6f || distanceSqr >= radiusSqr)
+                            continue;
+
+                        float distance = math.sqrt(distanceSqr);
+                        sum += (offset / distance) * (1f - distance / radius);
+
+                        if (++neighbors >= MaxSeparationNeighbors)
+                            return sum / neighbors;
+                    }
+                }
+            }
+
+            return neighbors > 0 ? sum / neighbors : float3.zero;
+        }
+
+        private static float3 ResolveMove(ref NavigationGridBlob grid, float3 from, float3 to)
+        {
+            // Outside the baked area there is no obstacle data, so allow the step instead of freezing.
+            if (IsFree(ref grid, to))
+                return to;
+
+            float3 alongX = new float3(to.x, from.y, from.z);
+            if (IsFree(ref grid, alongX))
+                return alongX;
+
+            float3 alongZ = new float3(from.x, from.y, to.z);
+            if (IsFree(ref grid, alongZ))
+                return alongZ;
+
+            return from;
+        }
+
+        private static bool IsFree(ref NavigationGridBlob grid, float3 position)
+        {
+            return !FormationPathfinder.WorldToCell(ref grid, position, out int x, out int z) ||
+                   FormationPathfinder.IsWalkable(ref grid, x, z);
+        }
     }
 
     private static int CellHash(float3 position)
@@ -274,28 +454,5 @@ public partial struct SoldierMovementSystem : ISystem
     private static int HashCell(int x, int z)
     {
         return (x * 73856093) ^ (z * 19349663);
-    }
-
-    private static float3 ResolveMove(ref NavigationGridBlob grid, float3 from, float3 to)
-    {
-        // Outside the baked area there is no obstacle data, so allow the step instead of freezing.
-        if (IsFree(ref grid, to))
-            return to;
-
-        float3 alongX = new float3(to.x, from.y, from.z);
-        if (IsFree(ref grid, alongX))
-            return alongX;
-
-        float3 alongZ = new float3(from.x, from.y, to.z);
-        if (IsFree(ref grid, alongZ))
-            return alongZ;
-
-        return from;
-    }
-
-    private static bool IsFree(ref NavigationGridBlob grid, float3 position)
-    {
-        return !FormationPathfinder.WorldToCell(ref grid, position, out int x, out int z) ||
-               FormationPathfinder.IsWalkable(ref grid, x, z);
     }
 }

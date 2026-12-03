@@ -13,4 +13,4 @@ MonoBehaviour:
   m_Name: SoldierLibrary
   m_EditorClassIdentifier: Assembly-CSharp::SoldierModelLibrary
   models:
-  - {fileID: 0}
+  - {fileID: 11400000, guid: c077dde571d722943b453942ceb504fd, type: 2}

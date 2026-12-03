@@ -1,3 +1,4 @@
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Rendering;
@@ -84,11 +85,41 @@ public partial struct FormationSelectionSystem : ISystem
                 color.ValueRW.Value = bodyColor;
         }
 
-        foreach (var (color, ring) in
-                 SystemAPI.Query<RefRW<URPMaterialPropertyBaseColor>, RefRO<FormationRingTag>>())
+        EntityManager entityManager = state.EntityManager;
+
+        // Ring entities stay in the world but are excluded from rendering while their formation is
+        // not selected, so 10k transparent rings are not submitted every frame. Structural changes
+        // are collected first because they cannot run while the query is being iterated.
+        var ringsToShow = new NativeList<Entity>(64, Allocator.Temp);
+        var ringsToHide = new NativeList<Entity>(64, Allocator.Temp);
+        try
         {
-            if (ring.ValueRO.Formation == formation)
+            foreach (var (color, ring, ringEntity) in
+                     SystemAPI.Query<RefRW<URPMaterialPropertyBaseColor>, RefRO<FormationRingTag>>()
+                         .WithEntityAccess())
+            {
+                if (ring.ValueRO.Formation != formation)
+                    continue;
+
                 color.ValueRW.Value = ringColor;
+
+                bool hidden = entityManager.HasComponent<DisableRendering>(ringEntity);
+                if (selected && hidden)
+                    ringsToShow.Add(ringEntity);
+                else if (!selected && !hidden)
+                    ringsToHide.Add(ringEntity);
+            }
+
+            if (ringsToShow.Length > 0)
+                entityManager.RemoveComponent<DisableRendering>(ringsToShow.AsArray());
+
+            if (ringsToHide.Length > 0)
+                entityManager.AddComponent<DisableRendering>(ringsToHide.AsArray());
+        }
+        finally
+        {
+            ringsToShow.Dispose();
+            ringsToHide.Dispose();
         }
     }
 }

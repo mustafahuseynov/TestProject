@@ -38,7 +38,7 @@ Material:
     m_Ints: []
     m_Floats:
     - _Smoothness: 0.25
-    - _VatRowStep: 0.0021367522
+    - _VatRowStep: 0.003787879
     - _VatRowsPerFrame: 3
     m_Colors:
     - _BaseColor: {r: 1, g: 1, b: 1, a: 1}

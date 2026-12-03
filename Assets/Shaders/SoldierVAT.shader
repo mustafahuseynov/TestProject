@@ -122,6 +122,22 @@ Shader "Soldiers/SoldierVAT"
             return lerp(a, b, t);
         }
 
+        // Normals are stored as 2x 8-bit octahedral components packed into an RGHalf texture.
+        float3 DecodeOctahedralNormal(float2 encoded)
+        {
+            float2 octahedral = encoded * 2.0 - 1.0;
+            float3 normal = float3(octahedral.x, octahedral.y, 1.0 - abs(octahedral.x) - abs(octahedral.y));
+
+            if (normal.z < 0.0)
+            {
+                normal.xy = (1.0 - abs(normal.yx)) * float2(
+                    normal.x >= 0.0 ? 1.0 : -1.0,
+                    normal.y >= 0.0 ? 1.0 : -1.0);
+            }
+
+            return normalize(normal);
+        }
+
         float3 SampleVatNormal(float2 vatUV, float4 clip, float time)
         {
             float frames = max(clip.y, 1.0);
@@ -148,12 +164,14 @@ Shader "Soldiers/SoldierVAT"
             float rowsPerFrame = max(_VatRowsPerFrame, 1.0);
             float rowA = ((clip.x + f0) * rowsPerFrame + vatUV.y + 0.5) * _VatRowStep;
             float rowB = ((clip.x + f1) * rowsPerFrame + vatUV.y + 0.5) * _VatRowStep;
-            float3 a = SAMPLE_TEXTURE2D_LOD(_VatNormals, sampler_VatNormals, float2(vatUV.x, rowA), 0).xyz;
-            float3 b = SAMPLE_TEXTURE2D_LOD(_VatNormals, sampler_VatNormals, float2(vatUV.x, rowB), 0).xyz;
-            return lerp(a, b, t);
+            float2 normalA = SAMPLE_TEXTURE2D_LOD(_VatNormals, sampler_VatNormals, float2(vatUV.x, rowA), 0).xy;
+            float2 normalB = SAMPLE_TEXTURE2D_LOD(_VatNormals, sampler_VatNormals, float2(vatUV.x, rowB), 0).xy;
+            return DecodeOctahedralNormal(lerp(normalA, normalB, t));
         }
 
         // Falls back to the mesh's static position/normal when no VAT is bound (material preview).
+        // Skips the second clip entirely unless a crossfade is in progress, which halves the
+        // vertex texture fetches in the common steady state.
         void SampleSoldierVat(float2 vatUV, float3 inputPositionOS, float3 inputNormalOS,
             out float3 positionOS, out float3 normalOS)
         {
@@ -163,13 +181,56 @@ Shader "Soldiers/SoldierVAT"
             if (_VatRowStep <= 0.0)
                 return;
 
+            float blend = saturate(_VatTime.z);
+
+            if (blend <= 0.001)
+            {
+                positionOS = SampleVatPosition(vatUV, _VatClipA, _VatTime.x);
+                normalOS = SampleVatNormal(vatUV, _VatClipA, _VatTime.x);
+                return;
+            }
+
+            if (blend >= 0.999)
+            {
+                positionOS = SampleVatPosition(vatUV, _VatClipB, _VatTime.y);
+                normalOS = SampleVatNormal(vatUV, _VatClipB, _VatTime.y);
+                return;
+            }
+
             float3 positionA = SampleVatPosition(vatUV, _VatClipA, _VatTime.x);
             float3 positionB = SampleVatPosition(vatUV, _VatClipB, _VatTime.y);
-            positionOS = lerp(positionA, positionB, saturate(_VatTime.z));
+            positionOS = lerp(positionA, positionB, blend);
 
             float3 normalA = SampleVatNormal(vatUV, _VatClipA, _VatTime.x);
             float3 normalB = SampleVatNormal(vatUV, _VatClipB, _VatTime.y);
-            normalOS = normalize(lerp(normalA, normalB, saturate(_VatTime.z)));
+            normalOS = normalize(lerp(normalA, normalB, blend));
+        }
+
+        // Shadow and depth passes only need the deformed position.
+        void SampleSoldierVatPosition(float2 vatUV, float3 inputPositionOS, out float3 positionOS)
+        {
+            positionOS = inputPositionOS;
+
+            if (_VatRowStep <= 0.0)
+                return;
+
+            float blend = saturate(_VatTime.z);
+
+            if (blend <= 0.001)
+            {
+                positionOS = SampleVatPosition(vatUV, _VatClipA, _VatTime.x);
+                return;
+            }
+
+            if (blend >= 0.999)
+            {
+                positionOS = SampleVatPosition(vatUV, _VatClipB, _VatTime.y);
+                return;
+            }
+
+            float3 positionA = SampleVatPosition(vatUV, _VatClipA, _VatTime.x);
+            float3 positionB = SampleVatPosition(vatUV, _VatClipB, _VatTime.y);
+            positionOS = lerp(positionA, positionB, blend);
         }
         ENDHLSL
 
@@ -283,11 +344,10 @@ Shader "Soldiers/SoldierVAT"
                 SetupDOTSSoldierProperties();
 
                 float3 positionOS;
-                float3 normalOS;
-                SampleSoldierVat(input.vatUV, input.positionOS.xyz, input.normalOS, positionOS, normalOS);
+                SampleSoldierVatPosition(input.vatUV, input.positionOS.xyz, out positionOS);
 
                 float3 positionWS = TransformObjectToWorld(positionOS);
-                float3 normalWS = TransformObjectToWorldNormal(normalOS);
+                float3 normalWS = TransformObjectToWorldNormal(input.normalOS);
 
                 #if _CASTING_PUNCTUAL_LIGHT_SHADOW
                 float3 lightDirectionWS = normalize(_LightPosition - positionWS);
@@ -340,8 +400,7 @@ Shader "Soldiers/SoldierVAT"
                 SetupDOTSSoldierProperties();
 
                 float3 positionOS;
-                float3 normalOS;
-                SampleSoldierVat(input.vatUV, input.positionOS.xyz, input.normalOS, positionOS, normalOS);
+                SampleSoldierVatPosition(input.vatUV, input.positionOS.xyz, out positionOS);
 
                 output.positionCS = TransformObjectToHClip(positionOS);
                 return output;

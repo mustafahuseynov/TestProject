@@ -6,62 +6,100 @@ using UnityEngine;
 
 /// <summary>
 /// Bakes a skinned Mixamo character plus its clips into a <see cref="SoldierModelSet"/>: one merged
-/// mesh with UV3 vertex indices, RGBAHalf position/normal atlases, and one SoldierVAT material per
-/// submesh. Models made of several SkinnedMeshRenderers (e.g. Y Bot body + joints) are merged.
+/// mesh with UV3 vertex indices, RGBAHalf position / RGHalf normal atlases, and one SoldierVAT
+/// material per submesh. Models made of several SkinnedMeshRenderers (e.g. Y Bot body + joints) are
+/// merged.
 /// </summary>
-public class SoldierVatBakerWindow : ScriptableWizard
+public class SoldierVatBakerWindow : EditorWindow
 {
-    [Header("Source")]
-    [Tooltip("Mixamo character model (rig type Generic).")]
-    public GameObject model;
-
-    [Tooltip("Idle clip, authored in place.")]
-    public AnimationClip idleClip;
-
-    [Tooltip("Walking clip, authored in place.")]
-    public AnimationClip walkClip;
-
-    [Tooltip("Speed in m/s the walk clip was authored for. Soldier playback is synced against this.")]
-    [Min(0.1f)]
-    public float walkReferenceSpeed = 1.5f;
-
-    [Header("Bake Settings")]
-    [Tooltip("Idle bake rate. Idle is slow, so a low rate saves texture memory.")]
-    [Range(5, 60)]
-    public int idleFps = 15;
-
-    [Tooltip("Walk bake rate.")]
-    [Range(5, 60)]
-    public int walkFps = 30;
-
-    [Tooltip("Extra mesh LOD levels generated on the baked mesh. Entities Graphics selects them per soldier from screen size.")]
-    [Range(0, 4)]
-    public int extraLods = 2;
-
-    [Tooltip("Rotate the baked mesh around Y. Set to 180 if the soldier walks backwards.")]
-    public float yawOffsetDegrees;
-
-    [Header("Output")]
-    public string outputFolder = "Assets/Models & Animations/Baked";
-
-    public string assetName = "Soldier";
+    // Serialized so a re-bake does not lose the setup when the bake triggers an asset import and
+    // therefore a domain reload.
+    [SerializeField] private GameObject model;
+    [SerializeField] private AnimationClip idleClip;
+    [SerializeField] private AnimationClip walkClip;
+    [SerializeField] private float walkReferenceSpeed = 1.5f;
+    [SerializeField] private int idleFps = 8;
+    [SerializeField] private int walkFps = 20;
+    [SerializeField] private int extraLods = 2;
+    [SerializeField] private float yawOffsetDegrees;
+    [SerializeField] private string outputFolder = "Assets/Models & Animations/Baked";
+    [SerializeField] private string assetName = "Soldier";
+    [SerializeField] private SoldierModelLibrary library;
+    private Vector2 scrollPosition;
 
     [MenuItem("Tools/Soldiers/Bake VAT Soldier Model...")]
     private static void OpenWindow()
     {
-        DisplayWizard<SoldierVatBakerWindow>("Bake VAT Soldier Model", "Bake");
+        var window = GetWindow<SoldierVatBakerWindow>(false, "Bake VAT Soldier Model", true);
+        window.minSize = new Vector2(420f, 460f);
+        window.Show();
     }
 
-    private void OnWizardUpdate()
+    private void OnGUI()
     {
-        isValid = model != null && idleClip != null && walkClip != null && !string.IsNullOrWhiteSpace(assetName);
+        scrollPosition = EditorGUILayout.BeginScrollView(scrollPosition);
+
+        try
+        {
+            EditorGUILayout.LabelField("Source", EditorStyles.boldLabel);
+            model = (GameObject)EditorGUILayout.ObjectField(
+                new GUIContent("Model", "Mixamo character model (rig type Generic)."), model, typeof(GameObject), false);
+            idleClip = (AnimationClip)EditorGUILayout.ObjectField(
+                new GUIContent("Idle Clip", "Idle clip, authored in place."), idleClip, typeof(AnimationClip), false);
+            walkClip = (AnimationClip)EditorGUILayout.ObjectField(
+                new GUIContent("Walk Clip", "Walking clip, authored in place."), walkClip, typeof(AnimationClip), false);
+            walkReferenceSpeed = EditorGUILayout.FloatField(
+                new GUIContent("Walk Reference Speed", "Speed in m/s the walk clip was authored for."), Mathf.Max(0.1f, walkReferenceSpeed));
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Bake Settings", EditorStyles.boldLabel);
+            idleFps = EditorGUILayout.IntSlider(
+                new GUIContent("Idle Fps", "Idle bake rate. Idle is slow, so a low rate saves texture memory."), idleFps, 5, 60);
+            walkFps = EditorGUILayout.IntSlider(
+                new GUIContent("Walk Fps", "Walk bake rate."), walkFps, 5, 60);
+            extraLods = EditorGUILayout.IntSlider(
+                new GUIContent("Extra Lods", "Mesh LOD levels generated on top of the first level."), extraLods, 0, 4);
+            yawOffsetDegrees = EditorGUILayout.FloatField(
+                new GUIContent("Yaw Offset", "Rotate the baked mesh around Y. Set to 180 if the soldier walks backwards."), yawOffsetDegrees);
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Output", EditorStyles.boldLabel);
+            outputFolder = EditorGUILayout.TextField(new GUIContent("Output Folder"), outputFolder);
+            assetName = EditorGUILayout.TextField(new GUIContent("Asset Name"), assetName);
+            library = (SoldierModelLibrary)EditorGUILayout.ObjectField(
+                new GUIContent(
+                    "Model Library",
+                    "Optional. When set, the baked model is added to this library so the scene spawns it without manual wiring."),
+                library,
+                typeof(SoldierModelLibrary),
+                false);
+
+            EditorGUILayout.Space();
+            bool valid = model != null && idleClip != null && walkClip != null && !string.IsNullOrWhiteSpace(assetName);
+
+            using (new EditorGUI.DisabledScope(!valid))
+            {
+                if (GUILayout.Button("Bake", GUILayout.Height(30f)))
+                {
+                    // Deferred so asset creation and reimports never run inside an IMGUI layout pass.
+                    EditorApplication.delayCall += Bake;
+                }
+            }
+
+            if (!valid)
+                EditorGUILayout.HelpBox("Assign a model, an idle clip and a walk clip to bake.", MessageType.Info);
+        }
+        finally
+        {
+            EditorGUILayout.EndScrollView();
+        }
     }
 
-    private void OnWizardCreate()
+    private void Bake()
     {
         try
         {
-            SoldierVatBaker.Bake(
+            SoldierModelSet modelSet = SoldierVatBaker.Bake(
                 model,
                 outputFolder,
                 assetName,
@@ -72,12 +110,51 @@ public class SoldierVatBakerWindow : ScriptableWizard
                 walkReferenceSpeed,
                 extraLods,
                 yawOffsetDegrees);
+
+            RegisterInLibrary(modelSet);
         }
         catch (Exception exception)
         {
             Debug.LogException(exception);
             EditorUtility.DisplayDialog("VAT bake failed", exception.Message, "OK");
         }
+    }
+
+    /// <summary>Fills the first empty library slot so a freshly baked model is used right away.</summary>
+    private void RegisterInLibrary(SoldierModelSet modelSet)
+    {
+        if (library == null || modelSet == null)
+            return;
+
+        var serialized = new SerializedObject(library);
+        SerializedProperty models = serialized.FindProperty("models");
+        if (models == null)
+            return;
+
+        int emptySlot = -1;
+        for (int i = 0; i < models.arraySize; i++)
+        {
+            UnityEngine.Object existing = models.GetArrayElementAtIndex(i).objectReferenceValue;
+            if (existing == modelSet)
+                return;
+
+            if (existing == null && emptySlot < 0)
+                emptySlot = i;
+        }
+
+        if (emptySlot >= 0)
+        {
+            models.GetArrayElementAtIndex(emptySlot).objectReferenceValue = modelSet;
+        }
+        else
+        {
+            models.InsertArrayElementAtIndex(models.arraySize);
+            models.GetArrayElementAtIndex(models.arraySize - 1).objectReferenceValue = modelSet;
+        }
+
+        serialized.ApplyModifiedPropertiesWithoutUndo();
+        EditorUtility.SetDirty(library);
+        AssetDatabase.SaveAssets();
     }
 }
 
@@ -177,7 +254,7 @@ public static class SoldierVatBaker
                 anisoLevel = 0
             };
 
-            var normalTexture = new Texture2D(textureWidth, textureHeight, TextureFormat.RGBAHalf, false, true)
+            var normalTexture = new Texture2D(textureWidth, textureHeight, TextureFormat.RGHalf, false, true)
             {
                 name = assetName + "_VatNormals",
                 filterMode = FilterMode.Point,
@@ -226,7 +303,9 @@ public static class SoldierVatBaker
                             Vector3 normal = yaw * normals[vertexIndex];
 
                             positionRow[destination] = new Color(position.x, position.y, position.z, 1f);
-                            normalRow[destination] = new Color(normal.x, normal.y, normal.z, 1f);
+
+                            Vector2 encodedNormal = EncodeOctahedral(normal);
+                            normalRow[destination] = new Color(encodedNormal.x, encodedNormal.y, 0f, 1f);
 
                             boundsMin = Vector3.Min(boundsMin, position);
                             boundsMax = Vector3.Max(boundsMax, position);
@@ -294,8 +373,6 @@ public static class SoldierVatBaker
             AssetDatabase.CreateAsset(modelSet, modelSetPath);
 
             AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
-
             Selection.activeObject = modelSet;
             EditorGUIUtility.PingObject(modelSet);
 
@@ -430,6 +507,24 @@ public static class SoldierVatBaker
 
         mesh.UploadMeshData(false);
         return mesh;
+    }
+
+    private static Vector2 EncodeOctahedral(Vector3 normal)
+    {
+        normal = normal.normalized;
+        float l1 = Mathf.Abs(normal.x) + Mathf.Abs(normal.y) + Mathf.Abs(normal.z);
+        if (l1 < 1e-6f)
+            return new Vector2(0.5f, 0.5f);
+
+        var octahedral = new Vector2(normal.x / l1, normal.y / l1);
+        if (normal.z < 0f)
+        {
+            octahedral = new Vector2(
+                (1f - Mathf.Abs(octahedral.y)) * (octahedral.x >= 0f ? 1f : -1f),
+                (1f - Mathf.Abs(octahedral.x)) * (octahedral.y >= 0f ? 1f : -1f));
+        }
+
+        return octahedral * 0.5f + new Vector2(0.5f, 0.5f);
     }
 
     private static bool SameVertexOrder(Mesh reference, Mesh candidate)

@@ -71,6 +71,12 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Optional baked soldier model library. When empty, soldiers render as procedural capsules.")]
     [SerializeField] private SoldierModelLibrary soldierModels;
 
+    [Tooltip("Positive values push soldiers towards lower-detail LODs. 1 skips the full-detail LOD entirely.")]
+    [SerializeField] private float meshLodBias = 1f;
+
+    [Tooltip("Debug: forces one mesh LOD level for every soldier (-1 = automatic).")]
+    [SerializeField] private int forceMeshLod = -1;
+
     [Header("Battle Movement")]
     [Tooltip("Walking speed in meters per second while marching to a formation slot. Match this to the baked walk clip so feet do not slide.")]
     [Min(0.1f)]
@@ -145,7 +151,11 @@ public class BattlefieldBootstrap : MonoBehaviour
         RenderMeshArray renderMeshArray = renderSetup.RenderMeshArray;
         MaterialMeshInfo soldierMeshInfo = renderSetup.SoldierMeshInfo;
         MaterialMeshInfo ringMeshInfo = renderSetup.RingMeshInfo;
-        var renderDescription = new RenderMeshDescription(ShadowCastingMode.On, receiveShadows: true);
+        var renderDescription = new RenderMeshDescription(
+            ShadowCastingMode.On,
+            receiveShadows: true,
+            forceMeshLod: forceMeshLod,
+            meshLodSelectionBias: meshLodBias);
 
         Entity globals = CreateGlobals(entityManager, renderSetup.UsingModel);
 
@@ -200,7 +210,8 @@ public class BattlefieldBootstrap : MonoBehaviour
         EntityArchetype ringArchetype = entityManager.CreateArchetype(
             typeof(LocalTransform),
             typeof(FormationRingTag),
-            typeof(URPMaterialPropertyBaseColor));
+            typeof(URPMaterialPropertyBaseColor),
+            typeof(DisableRendering));
 
         EntityArchetype formationArchetype = entityManager.CreateArchetype(
             typeof(FormationData),

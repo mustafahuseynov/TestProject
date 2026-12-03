@@ -20,16 +20,16 @@ MonoBehaviour:
   clips:
   - Name: Idle
     StartRow: 0
-    FrameCount: 125
-    Fps: 15
+    FrameCount: 67
+    Fps: 8
     Loop: 1
     ReferenceSpeed: 0
   - Name: Walking
-    StartRow: 125
-    FrameCount: 31
-    Fps: 30
+    StartRow: 67
+    FrameCount: 21
+    Fps: 20
     Loop: 1
     ReferenceSpeed: 1.5
   idleClipIndex: 0
   walkClipIndex: 1
-  modelHeight: 1.7985059
+  modelHeight: 1.7984822
