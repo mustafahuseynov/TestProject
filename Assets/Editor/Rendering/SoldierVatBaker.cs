@@ -20,7 +20,11 @@ public class SoldierVatBakerWindow : EditorWindow
     [SerializeField] private float walkReferenceSpeed = 1.5f;
     [SerializeField] private int idleFps = 8;
     [SerializeField] private int walkFps = 20;
-    [SerializeField] private int extraLods = 2;
+    [SerializeField] private int extraLods = 5;
+    [SerializeField] private float firstLodScreenHeight = 0.30f;
+    [SerializeField] private float lodScreenHeightStep = 0.5f;
+    [SerializeField] private int jointsMaxLod = 3;
+    [SerializeField] private bool includeJoints = true;
     [SerializeField] private float yawOffsetDegrees;
     [SerializeField] private string outputFolder = "Assets/Models & Animations/Baked";
     [SerializeField] private string assetName = "Soldier";
@@ -58,7 +62,28 @@ public class SoldierVatBakerWindow : EditorWindow
             walkFps = EditorGUILayout.IntSlider(
                 new GUIContent("Walk Fps", "Walk bake rate."), walkFps, 5, 60);
             extraLods = EditorGUILayout.IntSlider(
-                new GUIContent("Extra Lods", "Mesh LOD levels generated on top of the first level."), extraLods, 0, 4);
+                new GUIContent(
+                    "Extra Lods",
+                    "Mesh LOD levels generated on top of the full detail level. The last level is what distant crowds draw."),
+                extraLods, 0, 7);
+            firstLodScreenHeight = EditorGUILayout.Slider(
+                new GUIContent(
+                    "First Lod Screen Height",
+                    "Screen height fraction of the model where LOD0 turns into LOD1. Lower keeps full detail further away."),
+                firstLodScreenHeight, 0.02f, 0.9f);
+            lodScreenHeightStep = EditorGUILayout.Slider(
+                new GUIContent(
+                    "Lod Screen Height Step",
+                    "Ratio between successive LOD transitions. 0.5 halves the on-screen size per level."),
+                lodScreenHeightStep, 0.25f, 0.9f);
+            jointsMaxLod = EditorGUILayout.IntSlider(
+                new GUIContent(
+                    "Joints Max Lod",
+                    "The Mixamo joint spheres stop drawing at this level and beyond. -1 keeps them at every level."),
+                jointsMaxLod, -1, 7);
+            includeJoints = EditorGUILayout.Toggle(
+                new GUIContent("Include Joints", "Bake the Mixamo joint sphere mesh at all. Turn off if it is hidden inside the body."),
+                includeJoints);
             yawOffsetDegrees = EditorGUILayout.FloatField(
                 new GUIContent("Yaw Offset", "Rotate the baked mesh around Y. Set to 180 if the soldier walks backwards."), yawOffsetDegrees);
 
@@ -108,7 +133,14 @@ public class SoldierVatBakerWindow : EditorWindow
                 walkClip,
                 walkFps,
                 walkReferenceSpeed,
-                extraLods,
+                new SoldierVatBaker.LodBakeSettings
+                {
+                    ExtraLevels = extraLods,
+                    FirstScreenHeight = firstLodScreenHeight,
+                    ScreenHeightStep = lodScreenHeightStep,
+                    JointsMaxLod = jointsMaxLod,
+                    IncludeJoints = includeJoints,
+                },
                 yawOffsetDegrees);
 
             RegisterInLibrary(modelSet);
@@ -162,6 +194,38 @@ public static class SoldierVatBaker
 {
     private const int MaxVatTextureWidth = 16384;
 
+    /// <summary>Reference pixel height the LOD curve is authored against. Screen-relative, so the
+    /// result only changes with render resolution, never with FOV.</summary>
+    private const float ReferencePixelHeight = 1440f;
+
+    /// <summary>How the baked mesh maps camera distance to LOD levels.</summary>
+    public struct LodBakeSettings
+    {
+        /// <summary>Levels generated on top of the full detail level.</summary>
+        public int ExtraLevels;
+
+        /// <summary>Screen height fraction (of the model) where LOD0 turns into LOD1.</summary>
+        public float FirstScreenHeight;
+
+        /// <summary>Ratio between successive transitions. 0.5 means every level halves the screen size.</summary>
+        public float ScreenHeightStep;
+
+        /// <summary>The joints submesh stops drawing at this level and beyond. -1 keeps it at every level.</summary>
+        public int JointsMaxLod;
+
+        /// <summary>When false the joint spheres are not baked at all.</summary>
+        public bool IncludeJoints;
+
+        public static LodBakeSettings Default => new LodBakeSettings
+        {
+            ExtraLevels = 5,
+            FirstScreenHeight = 0.30f,
+            ScreenHeightStep = 0.5f,
+            JointsMaxLod = 3,
+            IncludeJoints = true,
+        };
+    }
+
     private sealed class ClipSpec
     {
         public AnimationClip Clip;
@@ -188,7 +252,7 @@ public static class SoldierVatBaker
         AnimationClip walkClip,
         float walkFps,
         float walkReferenceSpeed,
-        int extraLods,
+        LodBakeSettings lod,
         float yawOffsetDegrees)
     {
         if (modelAsset == null)
@@ -224,6 +288,8 @@ public static class SoldierVatBaker
             WarnOnHumanoidRig(modelAsset);
 
             RendererPart[] parts = CollectRendererParts(instance);
+            if (!lod.IncludeJoints)
+                parts = WithoutJoints(parts);
 
             int vertexCount = 0;
             int submeshCount = 0;
@@ -345,7 +411,7 @@ public static class SoldierVatBaker
 
             string stem = UniqueStem(outputFolder, assetName);
 
-            Mesh runtimeMesh = BuildRuntimeMesh(parts, vertexCount, textureWidth, submeshCount, bounds, extraLods, yaw, stem);
+            Mesh runtimeMesh = BuildRuntimeMesh(parts, vertexCount, textureWidth, submeshCount, bounds, lod, yaw, stem);
             AssetDatabase.CreateAsset(runtimeMesh, $"{outputFolder}/{stem}_Mesh.asset");
             AssetDatabase.CreateAsset(positionTexture, $"{outputFolder}/{stem}_VatPositions.asset");
             AssetDatabase.CreateAsset(normalTexture, $"{outputFolder}/{stem}_VatNormals.asset");
@@ -425,7 +491,7 @@ public static class SoldierVatBaker
         int textureWidth,
         int submeshCount,
         Bounds bounds,
-        int extraLods,
+        LodBakeSettings lod,
         Quaternion yaw,
         string stem)
     {
@@ -485,12 +551,30 @@ public static class SoldierVatBaker
         mesh.SetUVs(3, vatUVs);
         mesh.bounds = bounds;
 
-        if (extraLods > 0)
+        if (lod.ExtraLevels > 0)
         {
             var candidate = (Mesh)UnityEngine.Object.Instantiate(mesh);
-            MeshLodUtility.GenerateMeshLods(candidate, extraLods + 1);
+            int requestedLevels = lod.ExtraLevels + 1;
 
-            if (candidate.vertexCount == vertexCount && candidate.lodCount > 1 && SameVertexOrder(mesh, candidate))
+            if (!TryGenerateLods(candidate, requestedLevels))
+            {
+                UnityEngine.Object.DestroyImmediate(candidate);
+                candidate = (Mesh)UnityEngine.Object.Instantiate(mesh);
+
+                if (!TryGenerateLods(candidate, 4))
+                {
+                    UnityEngine.Object.DestroyImmediate(candidate);
+                    Debug.LogWarning(
+                        "Mesh LOD generation failed; baking a single LOD. " +
+                        "Enable mesh LODs in the model importer instead.");
+                    candidate = null;
+                }
+            }
+
+            if (candidate != null &&
+                candidate.vertexCount == vertexCount &&
+                candidate.lodCount > 1 &&
+                SameVertexOrder(mesh, candidate))
             {
                 UnityEngine.Object.DestroyImmediate(mesh);
                 mesh = candidate;
@@ -498,15 +582,171 @@ public static class SoldierVatBaker
             }
             else
             {
-                UnityEngine.Object.DestroyImmediate(candidate);
-                Debug.LogWarning(
-                    "Mesh LOD generation changed the vertex data; baking without extra LODs. " +
-                    "Enable mesh LODs in the model importer instead.");
+                if (candidate != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(candidate);
+                    Debug.LogWarning(
+                        "Mesh LOD generation changed the vertex data; baking without extra LODs. " +
+                        "Enable mesh LODs in the model importer instead.");
+                }
             }
+        }
+
+        if (mesh.lodCount > 1)
+        {
+            mesh.lodSelectionCurve = BuildLodSelectionCurve(mesh, bounds, lod);
+            DropJointsFromFarLods(mesh, parts, lod.JointsMaxLod);
+            LogLodChain(mesh, stem);
         }
 
         mesh.UploadMeshData(false);
         return mesh;
+    }
+
+    private static bool TryGenerateLods(Mesh mesh, int levelCount)
+    {
+        try
+        {
+            MeshLodUtility.GenerateMeshLods(mesh, levelCount);
+            return mesh.lodCount > 1;
+        }
+        catch (Exception exception)
+        {
+            Debug.LogWarning($"MeshLodUtility.GenerateMeshLods({levelCount}) failed: {exception.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Authors the LOD selection curve so it expresses intent instead of Unity's automatic fit.
+    /// Entities Graphics evaluates <c>level = log2(distance * constant / boundsDiagonal) * slope + bias</c>,
+    /// where the constant only depends on render resolution, so a screen-height based curve keeps the
+    /// same visual result at any FOV or camera distance.
+    /// </summary>
+    private static Mesh.LodSelectionCurve BuildLodSelectionCurve(Mesh mesh, Bounds fallback, LodBakeSettings lod)
+    {
+        Bounds bounds = mesh.bounds.size.sqrMagnitude > 1e-6f ? mesh.bounds : fallback;
+        float step = Mathf.Clamp(lod.ScreenHeightStep, 0.1f, 0.95f);
+        float firstScreenHeight = Mathf.Clamp(lod.FirstScreenHeight, 0.01f, 0.99f);
+        float threshold = Mathf.Max(1e-4f, QualitySettings.meshLodThreshold);
+
+        // Every level halves the on-screen size, so the level index must climb by one when the
+        // screen height fraction halves.
+        float slope = -1f / Mathf.Log(step, 2f);
+
+        // Invert the formula at the LOD0 -> LOD1 transition so level 1 lands exactly on firstScreenHeight.
+        float metricAtFirstTransition = bounds.size.y * threshold /
+                                        (firstScreenHeight * ReferencePixelHeight * Mathf.Max(1e-3f, bounds.size.magnitude));
+        float bias = 1f - Mathf.Log(metricAtFirstTransition, 2f);
+
+        return new Mesh.LodSelectionCurve(slope, bias);
+    }
+
+    /// <summary>
+    /// Zeroes the index range of the joint sphere submeshes from <paramref name="maxLod"/> up. At those
+    /// distances the spheres are invisible but they are the majority of the triangles.
+    /// </summary>
+    private static void DropJointsFromFarLods(Mesh mesh, RendererPart[] parts, int maxLod)
+    {
+        if (maxLod < 0)
+            return;
+
+        int submesh = 0;
+        foreach (RendererPart part in parts)
+        {
+            bool joints = IsJointsPart(part);
+            for (int partSubmesh = 0; partSubmesh < part.SubmeshCount; partSubmesh++, submesh++)
+            {
+                if (!joints || submesh >= mesh.subMeshCount)
+                    continue;
+
+                MeshLodRange[] ranges = mesh.GetLods(submesh);
+                if (ranges == null || ranges.Length <= maxLod)
+                    continue;
+
+                bool changed = false;
+                for (int level = maxLod; level < ranges.Length; level++)
+                {
+                    if (ranges[level].indexCount == 0)
+                        continue;
+
+                    ranges[level].indexCount = 0;
+                    changed = true;
+                }
+
+                if (changed)
+                    mesh.SetLods(ranges, submesh, UnityEngine.Rendering.MeshUpdateFlags.Default);
+            }
+        }
+    }
+
+    private static void LogLodChain(Mesh mesh, string stem)
+    {
+        var report = new System.Text.StringBuilder();
+        for (int level = 0; level < mesh.lodCount; level++)
+        {
+            long indices = 0;
+            for (int submesh = 0; submesh < mesh.subMeshCount; submesh++)
+            {
+                MeshLodRange[] ranges = mesh.GetLods(submesh);
+                if (ranges != null && level < ranges.Length)
+                    indices += ranges[level].indexCount;
+            }
+
+            if (level > 0)
+                report.Append(", ");
+
+            report.Append($"LOD{level} {indices / 3:N0} tris");
+        }
+
+        Debug.Log(
+            $"VAT LODs for '{stem}': {mesh.lodCount} levels [{report}], " +
+            $"curve slope {mesh.lodSelectionCurve.lodSlope:0.###} / bias {mesh.lodSelectionCurve.lodBias:0.###}.");
+    }
+
+    private static RendererPart[] WithoutJoints(RendererPart[] parts)
+    {
+        var kept = new List<RendererPart>(parts.Length);
+        foreach (RendererPart part in parts)
+        {
+            if (IsJointsPart(part))
+                continue;
+
+            kept.Add(part);
+        }
+
+        if (kept.Count == 0)
+            throw new InvalidOperationException("Every skinned mesh renderer looked like a joints mesh; nothing left to bake.");
+
+        if (kept.Count == parts.Length)
+            Debug.LogWarning(
+                "No joints mesh was detected (looked for 'joint' in the renderer or material name), so 'Include Joints' did nothing.");
+
+        return kept.ToArray();
+    }
+
+    private static bool IsJointsPart(RendererPart part)
+    {
+        if (ContainsJoint(part.Renderer.name))
+            return true;
+
+        Material[] materials = part.Renderer.sharedMaterials;
+        if (materials == null)
+            return false;
+
+        foreach (Material material in materials)
+        {
+            if (material != null && ContainsJoint(material.name))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsJoint(string name)
+    {
+        return !string.IsNullOrEmpty(name) &&
+               name.IndexOf("joint", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     private static Vector2 EncodeOctahedral(Vector3 normal)

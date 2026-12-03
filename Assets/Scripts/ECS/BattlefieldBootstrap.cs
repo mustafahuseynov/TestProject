@@ -71,8 +71,8 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Optional baked soldier model library. When empty, soldiers render as procedural capsules.")]
     [SerializeField] private SoldierModelLibrary soldierModels;
 
-    [Tooltip("Positive values push soldiers towards lower-detail LODs. 1 skips the full-detail LOD entirely.")]
-    [SerializeField] private float meshLodBias = 1f;
+    [Tooltip("Positive values push soldiers towards lower-detail LODs. 0 leaves the baked LOD curve untouched; 1 is one whole level coarser.")]
+    [SerializeField] private float meshLodBias;
 
     [Tooltip("Debug: forces one mesh LOD level for every soldier (-1 = automatic).")]
     [SerializeField] private int forceMeshLod = -1;
@@ -156,6 +156,9 @@ public class BattlefieldBootstrap : MonoBehaviour
             receiveShadows: true,
             forceMeshLod: forceMeshLod,
             meshLodSelectionBias: meshLodBias);
+
+        if (renderSetup.UsingModel)
+            LogLodThresholds(soldierModels.Get(0));
 
         Entity globals = CreateGlobals(entityManager, renderSetup.UsingModel);
 
@@ -318,6 +321,38 @@ public class BattlefieldBootstrap : MonoBehaviour
         {
             return !query.IsEmptyIgnoreFilter;
         }
+    }
+
+    /// <summary>
+    /// Prints the camera distances where each mesh LOD takes over, so the LOD behaviour is visible
+    /// instead of having to be guessed. The baked curve is screen-relative (resolution independent),
+    /// so these distances are for the current camera's field of view.
+    /// </summary>
+    private void LogLodThresholds(SoldierModelSet model)
+    {
+        Mesh mesh = model != null ? model.Mesh : null;
+        if (mesh == null || mesh.lodCount <= 1)
+            return;
+
+        Camera camera = Camera.main;
+        float pixelHeight = camera != null ? camera.pixelHeight : Screen.height;
+        float fieldOfView = camera != null && !camera.orthographic ? camera.fieldOfView : 60f;
+        float threshold = Mathf.Max(1e-4f, QualitySettings.meshLodThreshold);
+        float constant = threshold * 2f * Mathf.Tan(fieldOfView * 0.5f * Mathf.Deg2Rad) / Mathf.Max(1f, pixelHeight);
+        float diagonal = Mathf.Max(1e-3f, mesh.bounds.size.magnitude);
+        Mesh.LodSelectionCurve curve = mesh.lodSelectionCurve;
+
+        var report = new System.Text.StringBuilder();
+        for (int level = 1; level < mesh.lodCount; level++)
+        {
+            float exponent = (level - curve.lodBias - meshLodBias) / Mathf.Max(1e-4f, curve.lodSlope);
+            float distance = diagonal / constant * Mathf.Pow(2f, exponent);
+            report.Append($"LOD{level} from {distance:0.#}m  ");
+        }
+
+        Debug.Log(
+            $"[Soldiers] {mesh.lodCount} LODs, curve slope {curve.lodSlope:0.###}/bias {curve.lodBias:0.###}, " +
+            $"bias {meshLodBias:0.##} at {pixelHeight:0}p / {fieldOfView:0.#}°: {report}");
     }
 
     private Entity CreateGlobals(EntityManager entityManager, bool animated)
