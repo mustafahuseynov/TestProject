@@ -34,11 +34,27 @@ public class FormationPlacementController : MonoBehaviour
     [Header("Formation")]
     [SerializeField] private FormationSettings settings = new FormationSettings();
 
+    [Header("Facing")]
+    [Tooltip("Degrees the facing rotates per mouse-wheel notch while drawing.")]
+    [Min(1f)]
+    [SerializeField] private float facingSnapDegrees = 15f;
+
+    [Tooltip("Degrees per second the facing rotates while Q or E is held.")]
+    [Min(1f)]
+    [SerializeField] private float facingRotateSpeed = 90f;
+
+    [Tooltip("Gap between the front row and the base of the facing arrow, in slot spacings.")]
+    [Min(0f)]
+    [SerializeField] private float facingArrowGap = 0.9f;
+
     private readonly List<Vector3> slotPositions = new List<Vector3>(256);
     private FormationPreviewRenderer previewRenderer;
     private Plane dragPlane;
     private Vector3 pressPoint;
     private Quaternion previewRotation = Quaternion.identity;
+    private Quaternion previewFacing = Quaternion.identity;
+    private float facingOffsetDegrees;
+    private int layoutSlotsPerRow = 1;
     private Entity selectedFormation = Entity.Null;
     private int selectedSoldierCount;
     private int placementSeed;
@@ -93,6 +109,7 @@ public class FormationPlacementController : MonoBehaviour
                 return;
             }
 
+            UpdateFacingInput(mouse);
             UpdateDrag(mouse.position.ReadValue());
             return;
         }
@@ -130,6 +147,7 @@ public class FormationPlacementController : MonoBehaviour
         pressPoint = groundPoint;
         selectedFormation = formation;
         selectedSoldierCount = soldierCount;
+        facingOffsetDegrees = 0f;
         isDragging = true;
         hasPreview = false;
 
@@ -160,6 +178,30 @@ public class FormationPlacementController : MonoBehaviour
         UpdateLayout(currentPoint - pressPoint);
     }
 
+    /// <summary>
+    /// Rotates the facing arrow with the mouse wheel (discrete steps) or by holding Q / E. The
+    /// camera zoom is suppressed while dragging so the wheel is free for the facing.
+    /// </summary>
+    private void UpdateFacingInput(Mouse mouse)
+    {
+        float scroll = mouse.scroll.ReadValue().y;
+        if (!Mathf.Approximately(scroll, 0f))
+            facingOffsetDegrees += Mathf.Sign(scroll) * facingSnapDegrees;
+
+        Keyboard keyboard = Keyboard.current;
+        if (keyboard != null)
+        {
+            float direction = 0f;
+            if (keyboard.qKey.isPressed) direction -= 1f;
+            if (keyboard.eKey.isPressed) direction += 1f;
+
+            if (direction != 0f)
+                facingOffsetDegrees += direction * facingRotateSpeed * Time.deltaTime;
+        }
+
+        facingOffsetDegrees = Mathf.Repeat(facingOffsetDegrees, 360f);
+    }
+
     private void UpdateLayout(Vector3 dragVector)
     {
         if (previewRenderer == null)
@@ -182,7 +224,7 @@ public class FormationPlacementController : MonoBehaviour
         if (settings.flipVertical)
             stackSide = -stackSide;
 
-        FormationLayout.Calculate(
+        FormationLayoutResult layout = FormationLayout.Calculate(
             settings,
             pressPoint,
             rowDirection,
@@ -191,11 +233,37 @@ public class FormationPlacementController : MonoBehaviour
             slotPositions,
             selectedSoldierCount);
 
+        layoutSlotsPerRow = Mathf.Max(1, layout.SlotsPerRow);
         previewRotation = Quaternion.LookRotation(rowDirection, Vector3.up);
 
+        // Rows stack away from the front of the formation, so "forward" is the opposite direction.
+        // That points the unit away from the player's camera by default.
+        Vector3 forward = Vector3.ProjectOnPlane(-stackSide, Vector3.up);
+        forward = forward.sqrMagnitude > 1e-6f ? forward.normalized : Vector3.forward;
+        forward = Quaternion.AngleAxis(facingOffsetDegrees, Vector3.up) * forward;
+
+        previewFacing = Quaternion.LookRotation(forward, Vector3.up);
+
         previewRenderer.SetLayout(slotPositions);
+        previewRenderer.SetDirection(
+            GetFrontRowCenter() + forward * (settings.slotSpacing * facingArrowGap),
+            previewFacing);
         previewRenderer.SetVisible(true);
         hasPreview = true;
+    }
+
+    private Vector3 GetFrontRowCenter()
+    {
+        int count = slotPositions.Count;
+        if (count == 0)
+            return pressPoint;
+
+        int rowSlots = Mathf.Clamp(layoutSlotsPerRow, 1, count);
+        Vector3 sum = Vector3.zero;
+        for (int i = 0; i < rowSlots; i++)
+            sum += slotPositions[i];
+
+        return sum / rowSlots;
     }
 
     private void EndDrag()
@@ -261,7 +329,8 @@ public class FormationPlacementController : MonoBehaviour
             {
                 Formation = selectedFormation,
                 SlotCount = slotCount,
-                Rotation = previewRotation
+                Rotation = previewFacing,
+                SlotsPerRow = layoutSlotsPerRow
             });
         }
     }

@@ -18,10 +18,20 @@ public class CameraController : MonoBehaviour
     [Header("Rotation")]
     [SerializeField] private float rotationSpeed = 0.2f;
 
+    [Header("References")]
+    [Tooltip("Formation placement controller that takes over the mouse wheel while a formation is being drawn. Defaults to this object's controller.")]
+    [SerializeField] private FormationPlacementController formationPlacement;
+
     private Vector3 movementVelocity;
     private Vector3 zoomVelocity;
 
     private float targetHeight;
+
+    private void Awake()
+    {
+        if (formationPlacement == null)
+            formationPlacement = GetComponent<FormationPlacementController>();
+    }
 
     private void Start()
     {
@@ -101,6 +111,10 @@ public class CameraController : MonoBehaviour
     private void HandleZoom()
     {
         if (Mouse.current == null)
+            return;
+
+        // The wheel rotates the facing while a formation is being drawn, so leave the zoom alone.
+        if (formationPlacement != null && formationPlacement.IsDragging)
             return;
 
         float scroll = Mouse.current.scroll.ReadValue().y;

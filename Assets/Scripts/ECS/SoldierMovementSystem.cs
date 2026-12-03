@@ -362,16 +362,31 @@ public partial struct SoldierMovementSystem : ISystem
                 movement.StuckTime = 0f;
             }
 
-            if (!arrivedNow)
+            // Square up to the formation facing on the final leg so the unit ends the march aligned
+            // instead of keeping the rotation it travelled with.
+            if (arrivedNow)
             {
-                float3 facing = newPosition - position;
-                facing.y = 0f;
-                if (math.lengthsq(facing) > 1e-6f)
+                transform.Rotation = ResolveFormationFacing(movement.Facing, transform.Rotation);
+            }
+            else
+            {
+                quaternion targetRotation;
+
+                if (onFinalWaypoint && targetDistance <= Settings.FacingBlendDistance)
                 {
-                    quaternion targetRotation = quaternion.LookRotationSafe(facing, math.up());
-                    float turn = math.saturate(Settings.TurnSpeed * DeltaTime);
-                    transform.Rotation = math.slerp(transform.Rotation, targetRotation, turn);
+                    targetRotation = ResolveFormationFacing(movement.Facing, transform.Rotation);
                 }
+                else
+                {
+                    float3 travel = newPosition - position;
+                    travel.y = 0f;
+                    targetRotation = math.lengthsq(travel) > 1e-6f
+                        ? quaternion.LookRotationSafe(travel, math.up())
+                        : transform.Rotation;
+                }
+
+                float turn = math.saturate(Settings.TurnSpeed * DeltaTime);
+                transform.Rotation = math.slerp(transform.Rotation, targetRotation, turn);
             }
 
             transform.Position = newPosition;
@@ -382,6 +397,11 @@ public partial struct SoldierMovementSystem : ISystem
             {
                 Rings.AddNoResize(new RingUpdate { Entity = ring, Position = newPosition });
             }
+        }
+
+        private static quaternion ResolveFormationFacing(quaternion facing, quaternion fallback)
+        {
+            return math.lengthsq(facing.value) > 1e-8f ? facing : fallback;
         }
 
         private float3 ComputeSeparation(float3 position, float radius)

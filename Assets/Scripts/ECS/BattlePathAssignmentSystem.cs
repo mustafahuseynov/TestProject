@@ -6,9 +6,10 @@ using Unity.Transforms;
 
 /// <summary>
 /// Turns a confirmed Battle-Mode placement into marching orders without stalling the frame.
-/// The Hungarian assignment and every soldier's A* path are computed by one Burst job on a worker
-/// thread; this system only gathers inputs, schedules it, and copies the finished paths into
-/// soldier buffers once the job completes.
+/// The rank-preserving assignment runs on the main thread (it needs every soldier's current rank and
+/// costs microseconds), then a Burst job computes one A* path per soldier on a worker thread. This
+/// system only gathers inputs, schedules the job, and copies the finished paths into soldier buffers
+/// once it completes.
 /// </summary>
 [UpdateInGroup(typeof(SimulationSystemGroup))]
 [UpdateAfter(typeof(FormationPlacementSystem))]
@@ -25,20 +26,22 @@ public partial struct BattlePathAssignmentSystem : ISystem
     private int planningCount;
     private float planningMoveSpeed;
     private uint planningEpoch;
+    private quaternion planningFacing;
+    private int planningSlotsPerRow;
 
     private NativeList<Entity> gatherSoldiers;
     private NativeList<float3> gatherStarts;
-    private NativeList<float3> gatherSlots;
+    private NativeList<int> gatherRows;
 
     private NativeArray<Entity> planSoldiers;
     private NativeArray<float3> planStarts;
-    private NativeArray<float3> planSlots;
     private NativeArray<float3> planGoals;
+    private NativeArray<int> planSlotIndices;
     private NativeArray<int> planPathLengths;
     private NativeArray<float3> planPathPool;
     private int planCapacity;
 
-    private FormationAssignmentScratch assignmentScratch;
+    private FormationAssignmentScratch assignment;
     private PathfinderScratch pathScratch;
     private int pathScratchCells;
 
@@ -52,14 +55,15 @@ public partial struct BattlePathAssignmentSystem : ISystem
 
         gatherSoldiers = new NativeList<Entity>(MinPlanCapacity, Allocator.Persistent);
         gatherStarts = new NativeList<float3>(MinPlanCapacity, Allocator.Persistent);
-        gatherSlots = new NativeList<float3>(MinPlanCapacity, Allocator.Persistent);
+        gatherRows = new NativeList<int>(MinPlanCapacity, Allocator.Persistent);
 
-        assignmentScratch = default;
+        assignment = default;
         pathScratch = default;
         planCapacity = 0;
         pathScratchCells = 0;
         planningPending = false;
         warmedUp = false;
+        planningSlotsPerRow = 1;
     }
 
     public void OnDestroy(ref SystemState state)
@@ -68,10 +72,10 @@ public partial struct BattlePathAssignmentSystem : ISystem
 
         if (gatherSoldiers.IsCreated) gatherSoldiers.Dispose();
         if (gatherStarts.IsCreated) gatherStarts.Dispose();
-        if (gatherSlots.IsCreated) gatherSlots.Dispose();
+        if (gatherRows.IsCreated) gatherRows.Dispose();
 
         DisposePlanBuffers();
-        assignmentScratch.Dispose();
+        assignment.Dispose();
         pathScratch.Dispose();
     }
 
@@ -113,7 +117,7 @@ public partial struct BattlePathAssignmentSystem : ISystem
         if (usableSlots <= 0)
             return;
 
-        SchedulePlan(ref state, move.Formation, slots, usableSlots);
+        SchedulePlan(ref state, move.Formation, slots, usableSlots, move.Rotation, move.SlotsPerRow);
     }
 
     /// <summary>
@@ -134,21 +138,19 @@ public partial struct BattlePathAssignmentSystem : ISystem
             return;
 
         EnsurePlanCapacity(MinPlanCapacity);
-        assignmentScratch.EnsureCapacity(MinPlanCapacity);
+        assignment.EnsureCapacity(MinPlanCapacity);
         EnsurePathScratch(cells);
 
         var warmup = new BattleMovePlanningJob
         {
             Starts = planStarts,
-            Slots = planSlots,
-            Count = 0,
             Goals = planGoals,
+            Count = 0,
             PathLengths = planPathLengths,
             PathPool = planPathPool,
             PathStride = PathStride,
             Navigation = default,
             HasNavigation = false,
-            AssignmentScratch = assignmentScratch,
             PathScratch = pathScratch
         };
 
@@ -160,10 +162,13 @@ public partial struct BattlePathAssignmentSystem : ISystem
         ref SystemState state,
         Entity formation,
         DynamicBuffer<FormationPlacementSlot> slots,
-        int usableSlots)
+        int usableSlots,
+        quaternion facing,
+        int slotsPerRow)
     {
         gatherSoldiers.Clear();
         gatherStarts.Clear();
+        gatherRows.Clear();
 
         foreach (var (transform, member, entity) in
                  SystemAPI.Query<RefRO<LocalTransform>, RefRO<FormationMember>>().WithEntityAccess())
@@ -173,23 +178,37 @@ public partial struct BattlePathAssignmentSystem : ISystem
 
             gatherSoldiers.Add(entity);
             gatherStarts.Add(transform.ValueRO.Position);
+            gatherRows.Add(member.ValueRO.Row);
         }
 
         int count = math.min(gatherSoldiers.Length, usableSlots);
         if (count <= 0)
             return;
 
-        gatherSlots.Clear();
-        for (int slot = 0; slot < count; slot++)
-            gatherSlots.Add(slots[slot].Position);
-
         EnsurePlanCapacity(count);
+        assignment.EnsureCapacity(count);
 
         for (int i = 0; i < count; i++)
         {
             planSoldiers[i] = gatherSoldiers[i];
             planStarts[i] = gatherStarts[i];
-            planSlots[i] = gatherSlots[i];
+
+            assignment.SoldierPositions[i] = gatherStarts[i];
+            assignment.SoldierRows[i] = gatherRows[i];
+            assignment.Slots[i] = slots[i].Position;
+        }
+
+        if (slotsPerRow <= 0)
+            slotsPerRow = count;
+
+        float3 rowAxis = FormationAssignment.ResolveRowAxis(assignment.Slots, count, slotsPerRow);
+        FormationAssignment.Solve(count, slotsPerRow, rowAxis, ref assignment);
+
+        for (int i = 0; i < count; i++)
+        {
+            int slotIndex = assignment.Assignment[i];
+            planSlotIndices[i] = slotIndex;
+            planGoals[i] = assignment.Slots[slotIndex];
         }
 
         FormationBattleSettings settings = SystemAPI.GetSingleton<FormationBattleSettings>();
@@ -212,21 +231,20 @@ public partial struct BattlePathAssignmentSystem : ISystem
         if (!hasNavigation)
             EnsurePathScratch(1);
 
-        assignmentScratch.EnsureCapacity(count);
         planningEpoch = SystemAPI.GetSingleton<GameModeState>().PlacementEpoch;
+        planningFacing = facing;
+        planningSlotsPerRow = slotsPerRow;
 
         var job = new BattleMovePlanningJob
         {
             Starts = planStarts,
-            Slots = planSlots,
-            Count = count,
             Goals = planGoals,
+            Count = count,
             PathLengths = planPathLengths,
             PathPool = planPathPool,
             PathStride = PathStride,
             Navigation = navigation.Blob,
             HasNavigation = hasNavigation,
-            AssignmentScratch = assignmentScratch,
             PathScratch = pathScratch
         };
 
@@ -248,6 +266,7 @@ public partial struct BattlePathAssignmentSystem : ISystem
             return;
 
         EntityManager entityManager = state.EntityManager;
+        int slotsPerRow = math.max(1, planningSlotsPerRow);
 
         for (int i = 0; i < count; i++)
         {
@@ -276,9 +295,16 @@ public partial struct BattlePathAssignmentSystem : ISystem
                 NextWaypoint = path[0].Position,
                 Speed = planningMoveSpeed,
                 StuckTime = 0f,
-                WaypointIndex = 0
+                WaypointIndex = 0,
+                Facing = planningFacing
             });
             entityManager.SetComponentEnabled<SoldierMoving>(entity, true);
+
+            int slotIndex = planSlotIndices[i];
+            FormationMember member = entityManager.GetComponentData<FormationMember>(entity);
+            member.SlotIndex = slotIndex;
+            member.Row = slotIndex / slotsPerRow;
+            entityManager.SetComponentData(entity, member);
         }
     }
 
@@ -302,8 +328,8 @@ public partial struct BattlePathAssignmentSystem : ISystem
         planCapacity = math.max(count, MinPlanCapacity);
         planSoldiers = new NativeArray<Entity>(planCapacity, Allocator.Persistent);
         planStarts = new NativeArray<float3>(planCapacity, Allocator.Persistent);
-        planSlots = new NativeArray<float3>(planCapacity, Allocator.Persistent);
         planGoals = new NativeArray<float3>(planCapacity, Allocator.Persistent);
+        planSlotIndices = new NativeArray<int>(planCapacity, Allocator.Persistent);
         planPathLengths = new NativeArray<int>(planCapacity, Allocator.Persistent);
         planPathPool = new NativeArray<float3>(planCapacity * PathStride, Allocator.Persistent);
     }
@@ -324,15 +350,15 @@ public partial struct BattlePathAssignmentSystem : ISystem
     {
         if (planSoldiers.IsCreated) planSoldiers.Dispose();
         if (planStarts.IsCreated) planStarts.Dispose();
-        if (planSlots.IsCreated) planSlots.Dispose();
         if (planGoals.IsCreated) planGoals.Dispose();
+        if (planSlotIndices.IsCreated) planSlotIndices.Dispose();
         if (planPathLengths.IsCreated) planPathLengths.Dispose();
         if (planPathPool.IsCreated) planPathPool.Dispose();
 
         planSoldiers = default;
         planStarts = default;
-        planSlots = default;
         planGoals = default;
+        planSlotIndices = default;
         planPathLengths = default;
         planPathPool = default;
         planCapacity = 0;

@@ -277,6 +277,7 @@ MonoBehaviour:
   minHeight: 1
   maxHeight: 40
   rotationSpeed: 0.2
+  formationPlacement: {fileID: 1391424037}
 --- !u!1 &410087039
 GameObject:
   m_ObjectHideFlags: 0
@@ -729,6 +730,9 @@ MonoBehaviour:
     maxRows: 2
     flipVertical: 1
     stationPositionJitter: 0.15
+  facingSnapDegrees: 15
+  facingRotateSpeed: 90
+  facingArrowGap: 0.9
 --- !u!114 &1391424038
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -744,6 +748,9 @@ MonoBehaviour:
   previewMaterial: {fileID: 0}
   previewColor: {r: 0.2, g: 0.75, b: 1, a: 0.65}
   markerDiameter: 0.8
+  directionColor: {r: 1, g: 0.86, b: 0.3, a: 0.9}
+  directionArrowLength: 3
+  directionArrowWidth: 1
   surfaceOffset: 0.02
 --- !u!4 &1391424039
 Transform:
@@ -796,6 +803,7 @@ MonoBehaviour:
   battleSeparationWeight: 0.9
   battleStuckTimeLimit: 0.75
   battleWaypointTolerance: 0.35
+  battleFacingBlendDistance: 1.5
 --- !u!114 &1391424041
 MonoBehaviour:
   m_ObjectHideFlags: 0

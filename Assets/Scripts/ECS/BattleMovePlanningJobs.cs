@@ -5,18 +5,21 @@ using Unity.Jobs;
 using Unity.Mathematics;
 
 /// <summary>
-/// Plans one confirmed Battle-Mode move entirely off the main thread: the Hungarian slot
-/// assignment followed by one A* path per soldier. Results are written into plain native arrays
-/// (no ECS access), so the main thread can copy them into soldier buffers when the job completes.
+/// Plans the walk of one confirmed Battle-Mode move entirely off the main thread: one A* path per
+/// soldier toward the slot it was already assigned. Assignment happens on the main thread because it
+/// needs each soldier's current rank; this job only turns goals into paths and writes plain native
+/// arrays (no ECS access), so the main thread can copy the result into soldier buffers afterwards.
 /// </summary>
 [BurstCompile]
 public struct BattleMovePlanningJob : IJob
 {
     public NativeArray<float3> Starts;
-    public NativeArray<float3> Slots;
+
+    /// <summary>Slot assigned to each soldier; rewritten with the walkable goal actually used.</summary>
+    public NativeArray<float3> Goals;
+
     public int Count;
 
-    public NativeArray<float3> Goals;
     public NativeArray<int> PathLengths;
     public NativeArray<float3> PathPool;
     public int PathStride;
@@ -24,7 +27,6 @@ public struct BattleMovePlanningJob : IJob
     public BlobAssetReference<NavigationGridBlob> Navigation;
     public bool HasNavigation;
 
-    public FormationAssignmentScratch AssignmentScratch;
     public PathfinderScratch PathScratch;
 
     public void Execute()
@@ -32,14 +34,9 @@ public struct BattleMovePlanningJob : IJob
         if (Count <= 0 || PathStride <= 0)
             return;
 
-        int assigned = FormationAssignment.Solve(Starts, Slots, Count, ref AssignmentScratch);
-        bool hasAssignment = assigned == Count;
-
         for (int i = 0; i < Count; i++)
         {
-            // Identity is only a defensive fallback; Solve normally returns a full assignment.
-            int slotIndex = hasAssignment ? AssignmentScratch.Assignment[i] : i;
-            float3 goal = Slots[slotIndex];
+            float3 goal = Goals[i];
             int baseIndex = i * PathStride;
 
             if (HasNavigation)

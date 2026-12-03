@@ -3,8 +3,8 @@ using UnityEngine;
 using UnityEngine.Rendering;
 
 /// <summary>
-/// Draws the formation slot preview with one instanced draw call. Positions are copied into
-/// reused matrices, so dragging does not create GameObjects or allocate every frame.
+/// Draws the formation slot preview and its facing arrow with instanced draw calls. Positions are
+/// copied into reused matrices, so dragging does not create GameObjects or allocate every frame.
 /// </summary>
 [DisallowMultipleComponent]
 public class FormationPreviewRenderer : MonoBehaviour
@@ -19,6 +19,17 @@ public class FormationPreviewRenderer : MonoBehaviour
     [Tooltip("Diameter of each preview circle in world units.")]
     [Min(0.01f)]
     [SerializeField] private float markerDiameter = 0.8f;
+
+    [Tooltip("Tint of the facing arrow drawn at the front of the preview.")]
+    [SerializeField] private Color directionColor = new Color(1f, 0.86f, 0.3f, 0.9f);
+
+    [Tooltip("Length of the facing arrow in world units.")]
+    [Min(0.1f)]
+    [SerializeField] private float directionArrowLength = 3f;
+
+    [Tooltip("Width of the facing arrow in world units.")]
+    [Min(0.01f)]
+    [SerializeField] private float directionArrowWidth = 1f;
 
     [Tooltip("Small lift above the formation plane to avoid z-fighting.")]
     [SerializeField] private float surfaceOffset = 0.02f;
@@ -36,9 +47,13 @@ public class FormationPreviewRenderer : MonoBehaviour
 
     private Matrix4x4[] matrices;
     private Matrix4x4[] batchMatrices;
+    private readonly Matrix4x4[] arrowMatrices = new Matrix4x4[1];
     private Mesh discMesh;
+    private Mesh arrowMesh;
     private Material activeMaterial;
+    private Material directionMaterial;
     private int instanceCount;
+    private bool hasDirection;
     private bool isVisible;
 
     public void SetLayout(IReadOnlyList<Vector3> slotPositions)
@@ -57,6 +72,19 @@ public class FormationPreviewRenderer : MonoBehaviour
         instanceCount = count;
     }
 
+    /// <summary>
+    /// Places the facing arrow at the front of the preview. The arrow keeps the formation's facing
+    /// independent of the slot footprint.
+    /// </summary>
+    public void SetDirection(Vector3 origin, Quaternion rotation)
+    {
+        arrowMatrices[0] = Matrix4x4.TRS(
+            origin + Vector3.up * surfaceOffset,
+            rotation,
+            new Vector3(directionArrowWidth, 1f, directionArrowLength));
+        hasDirection = true;
+    }
+
     public void SetVisible(bool visible)
     {
         isVisible = visible;
@@ -66,6 +94,7 @@ public class FormationPreviewRenderer : MonoBehaviour
     {
         isVisible = false;
         instanceCount = 0;
+        hasDirection = false;
     }
 
     private void Awake()
@@ -76,6 +105,8 @@ public class FormationPreviewRenderer : MonoBehaviour
     private void OnValidate()
     {
         markerDiameter = Mathf.Max(0.01f, markerDiameter);
+        directionArrowLength = Mathf.Max(0.1f, directionArrowLength);
+        directionArrowWidth = Mathf.Max(0.01f, directionArrowWidth);
     }
 
     private void OnDisable()
@@ -88,19 +119,25 @@ public class FormationPreviewRenderer : MonoBehaviour
         if (activeMaterial != null)
             Destroy(activeMaterial);
 
+        if (directionMaterial != null)
+            Destroy(directionMaterial);
+
         if (discMesh != null)
             Destroy(discMesh);
+
+        if (arrowMesh != null)
+            Destroy(arrowMesh);
     }
 
     private void LateUpdate()
     {
-        if (!isVisible || instanceCount <= 0)
+        if (!isVisible || (instanceCount <= 0 && !hasDirection))
             return;
 
         if (activeMaterial == null || discMesh == null)
             EnsureResources();
 
-        if (activeMaterial == null || discMesh == null || matrices == null)
+        if (matrices == null && !hasDirection)
             return;
 
         DrawInstanced();
@@ -108,6 +145,23 @@ public class FormationPreviewRenderer : MonoBehaviour
 
     private void DrawInstanced()
     {
+        if (directionMaterial != null && arrowMesh != null && hasDirection)
+        {
+            Graphics.DrawMeshInstanced(
+                arrowMesh,
+                0,
+                directionMaterial,
+                arrowMatrices,
+                1,
+                null,
+                ShadowCastingMode.Off,
+                false,
+                gameObject.layer);
+        }
+
+        if (instanceCount <= 0 || activeMaterial == null || discMesh == null || matrices == null)
+            return;
+
         if (instanceCount <= MaxInstancesPerBatch)
         {
             Graphics.DrawMeshInstanced(
@@ -158,14 +212,25 @@ public class FormationPreviewRenderer : MonoBehaviour
         if (discMesh == null)
             discMesh = CreateDiscMesh(DiscSegments);
 
-        if (activeMaterial != null)
-            return;
+        if (arrowMesh == null)
+            arrowMesh = CreateArrowMesh();
 
-        if (previewMaterial != null)
+        if (activeMaterial == null)
+            activeMaterial = CreateInstancedMaterial(previewMaterial, previewColor, "Formation Preview");
+
+        if (directionMaterial == null)
+            directionMaterial = CreateInstancedMaterial(null, directionColor, "Formation Facing");
+    }
+
+    private static Material CreateInstancedMaterial(Material source, Color color, string name)
+    {
+        Material material;
+
+        if (source != null)
         {
-            activeMaterial = new Material(previewMaterial)
+            material = new Material(source)
             {
-                name = "Formation Preview (Instance)",
+                name = name + " (Instance)",
                 hideFlags = HideFlags.HideAndDontSave
             };
         }
@@ -177,19 +242,20 @@ public class FormationPreviewRenderer : MonoBehaviour
 
             if (shader == null)
             {
-                Debug.LogWarning("FormationPreviewRenderer could not find a shader for the preview material.");
-                return;
+                Debug.LogWarning($"FormationPreviewRenderer could not find a shader for the {name} material.");
+                return null;
             }
 
-            activeMaterial = new Material(shader)
+            material = new Material(shader)
             {
-                name = "Formation Preview (Runtime)",
+                name = name + " (Runtime)",
                 hideFlags = HideFlags.HideAndDontSave
             };
-            ApplyPreviewColor(activeMaterial, previewColor);
+            ApplyPreviewColor(material, color);
         }
 
-        activeMaterial.enableInstancing = true;
+        material.enableInstancing = true;
+        return material;
     }
 
     private static void ApplyPreviewColor(Material material, Color color)
@@ -270,6 +336,71 @@ public class FormationPreviewRenderer : MonoBehaviour
 
         // Instanced batches are culled using the mesh bounds, so keep them large enough
         // that a formation anywhere in the scene is not rejected at the origin.
+        mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 100000f);
+        return mesh;
+    }
+
+    /// <summary>
+    /// Unit arrow lying in the XZ plane, pointing along +Z. The instance matrix supplies the world
+    /// scale, so the same mesh serves formations of any width. Both faces are built so the arrow
+    /// stays readable from a low camera.
+    /// </summary>
+    private static Mesh CreateArrowMesh()
+    {
+        const float shaftHalfWidth = 0.14f;
+        const float headHalfWidth = 0.45f;
+        const float shaftEnd = 0.62f;
+        const float tip = 1f;
+        const float tail = 0f;
+
+        var vertices = new Vector3[7];
+        vertices[0] = new Vector3(-shaftHalfWidth, 0f, tail);
+        vertices[1] = new Vector3(shaftHalfWidth, 0f, tail);
+        vertices[2] = new Vector3(shaftHalfWidth, 0f, shaftEnd);
+        vertices[3] = new Vector3(-shaftHalfWidth, 0f, shaftEnd);
+        vertices[4] = new Vector3(-headHalfWidth, 0f, shaftEnd);
+        vertices[5] = new Vector3(headHalfWidth, 0f, shaftEnd);
+        vertices[6] = new Vector3(0f, 0f, tip);
+
+        var triangles = new int[]
+        {
+            0, 1, 2, 0, 2, 3,
+            4, 5, 6
+        };
+
+        int faceTriangles = triangles.Length;
+        var allTriangles = new int[faceTriangles * 2];
+        var normals = new Vector3[vertices.Length * 2];
+        var allVertices = new Vector3[vertices.Length * 2];
+
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            allVertices[i] = vertices[i];
+            allVertices[i + vertices.Length] = vertices[i];
+            normals[i] = Vector3.up;
+            normals[i + vertices.Length] = Vector3.down;
+        }
+
+        for (int i = 0; i < faceTriangles; i++)
+            allTriangles[i] = triangles[i];
+
+        for (int triangle = 0; triangle < faceTriangles; triangle += 3)
+        {
+            int target = faceTriangles + triangle;
+            allTriangles[target] = triangles[triangle] + vertices.Length;
+            allTriangles[target + 1] = triangles[triangle + 2] + vertices.Length;
+            allTriangles[target + 2] = triangles[triangle + 1] + vertices.Length;
+        }
+
+        var mesh = new Mesh
+        {
+            name = "Formation Preview Arrow",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        mesh.vertices = allVertices;
+        mesh.normals = normals;
+        mesh.triangles = allTriangles;
+        mesh.RecalculateBounds();
         mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 100000f);
         return mesh;
     }

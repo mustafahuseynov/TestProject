@@ -33,6 +33,9 @@ public struct SoldierMovement : IComponentData
     public float Speed;
     public float StuckTime;
     public ushort WaypointIndex;
+
+    /// <summary>Formation facing the soldier squares up to on the last leg of the march.</summary>
+    public quaternion Facing;
 }
 
 /// <summary>Enableable so the movement system iterates only marching soldiers without structural changes.</summary>
@@ -61,6 +64,7 @@ public struct BattleMoveRequest : IComponentData
     public Entity Formation;
     public int SlotCount;
     public quaternion Rotation;
+    public int SlotsPerRow;
     public uint Generation;
     public uint PlacementEpoch;
 }
@@ -75,6 +79,7 @@ public struct FormationBattleSettings : IComponentData
     public float SeparationWeight;
     public float StuckTimeLimit;
     public float WaypointTolerance;
+    public float FacingBlendDistance;
 }
 
 /// <summary>Singleton handle to the baked navigation grid.</summary>

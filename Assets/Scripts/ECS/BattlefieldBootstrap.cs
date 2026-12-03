@@ -106,6 +106,10 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Min(0.05f)]
     [SerializeField] private float battleWaypointTolerance = 0.35f;
 
+    [Tooltip("Distance from the slot at which a soldier starts turning to the formation's facing, so the unit ends the march squared up.")]
+    [Min(0f)]
+    [SerializeField] private float battleFacingBlendDistance = 1.5f;
+
     private const float RingHeight = 0.02f;
     private const int PathCapacity = 256;
     private const int MaxSoldiersPerFormation = 200;
@@ -265,7 +269,8 @@ public class BattlefieldBootstrap : MonoBehaviour
                     entityManager.SetComponentData(soldiers[slot], new FormationMember
                     {
                         Formation = formation,
-                        SlotIndex = slot
+                        SlotIndex = slot,
+                        Row = GetInitialSlotRow(slot)
                     });
                     entityManager.SetComponentData(soldiers[slot], new SoldierMovement
                     {
@@ -273,7 +278,8 @@ public class BattlefieldBootstrap : MonoBehaviour
                         NextWaypoint = position,
                         Speed = battleMoveSpeed,
                         StuckTime = 0f,
-                        WaypointIndex = 0
+                        WaypointIndex = 0,
+                        Facing = quaternion.identity
                     });
                     entityManager.SetComponentEnabled<SoldierMoving>(soldiers[slot], false);
                     entityManager.SetComponentData(soldiers[slot], new SoldierRingLink { Ring = rings[slot] });
@@ -390,6 +396,7 @@ public class BattlefieldBootstrap : MonoBehaviour
             Formation = Entity.Null,
             SlotCount = 0,
             Rotation = quaternion.identity,
+            SlotsPerRow = 0,
             Generation = 0
         });
         entityManager.SetComponentData(globals, new FormationBattleSettings
@@ -400,7 +407,8 @@ public class BattlefieldBootstrap : MonoBehaviour
             SeparationRadius = battleSeparationRadius,
             SeparationWeight = battleSeparationWeight,
             StuckTimeLimit = battleStuckTimeLimit,
-            WaypointTolerance = battleWaypointTolerance
+            WaypointTolerance = battleWaypointTolerance,
+            FacingBlendDistance = battleFacingBlendDistance
         });
 
         // Reserve the preview buffer once so placing a formation never reallocates.
@@ -413,7 +421,7 @@ public class BattlefieldBootstrap : MonoBehaviour
     {
         int perRow = Mathf.Max(1, soldiersPerRow);
         int rowCount = Mathf.CeilToInt((float)soldiersPerFormation / perRow);
-        int row = slot / perRow;
+        int row = GetInitialSlotRow(slot);
         int column = slot % perRow;
         int soldiersInRow = Mathf.Min(perRow, soldiersPerFormation - row * perRow);
 
@@ -424,6 +432,12 @@ public class BattlefieldBootstrap : MonoBehaviour
         float x = center.x - fullWidth * 0.5f + (fullWidth - rowWidth) * 0.5f + column * slotSpacing;
         float z = center.z - depth * 0.5f + row * slotSpacing;
         return new float3(x, center.y, z);
+    }
+
+    /// <summary>Row the initial grid places the soldier in; it seeds rank preservation.</summary>
+    private int GetInitialSlotRow(int slot)
+    {
+        return slot / Mathf.Max(1, soldiersPerRow);
     }
 
     private float4 ResolveFormationColor(int formationIndex)

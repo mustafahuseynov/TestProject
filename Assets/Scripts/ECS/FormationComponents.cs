@@ -18,6 +18,9 @@ public struct FormationMember : IComponentData
 {
     public Entity Formation;
     public int SlotIndex;
+
+    /// <summary>Row (rank) the soldier holds. Assignments preserve it whenever the new formation allows it.</summary>
+    public int Row;
 }
 
 /// <summary>Per-formation data shared by selection and placement.</summary>
@@ -67,7 +70,12 @@ public struct FormationPlacementRequest : IComponentData
 {
     public Entity Formation;
     public int SlotCount;
+
+    /// <summary>Direction every soldier of the formation faces after the placement.</summary>
     public quaternion Rotation;
+
+    /// <summary>Slots in a full row of the preview, used to recover each slot's rank from its index.</summary>
+    public int SlotsPerRow;
 }
 
 public struct FormationPlacementSlot : IBufferElementData
