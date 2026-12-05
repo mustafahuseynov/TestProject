@@ -28,6 +28,7 @@ public partial struct BattlePathAssignmentSystem : ISystem
     private uint planningEpoch;
     private quaternion planningFacing;
     private int planningSlotsPerRow;
+    private Entity planningFormation;
 
     private NativeList<Entity> gatherSoldiers;
     private NativeList<float3> gatherStarts;
@@ -107,15 +108,24 @@ public partial struct BattlePathAssignmentSystem : ISystem
 
         GameModeState modeState = SystemAPI.GetSingleton<GameModeState>();
         if (modeState.Mode != GameMode.Battle || move.PlacementEpoch != modeState.PlacementEpoch)
+        {
+            ClearMovePending(ref state, move.Formation);
             return;
+        }
 
         if (move.SlotCount <= 0 || !SystemAPI.Exists(move.Formation))
+        {
+            ClearMovePending(ref state, move.Formation);
             return;
+        }
 
         DynamicBuffer<FormationPlacementSlot> slots = SystemAPI.GetSingletonBuffer<FormationPlacementSlot>(true);
         int usableSlots = math.min(move.SlotCount, slots.Length);
         if (usableSlots <= 0)
+        {
+            ClearMovePending(ref state, move.Formation);
             return;
+        }
 
         SchedulePlan(ref state, move.Formation, slots, usableSlots, move.Rotation, move.SlotsPerRow);
     }
@@ -234,6 +244,9 @@ public partial struct BattlePathAssignmentSystem : ISystem
         planningEpoch = SystemAPI.GetSingleton<GameModeState>().PlacementEpoch;
         planningFacing = facing;
         planningSlotsPerRow = slotsPerRow;
+        planningFormation = formation;
+
+        FormationPlacementSystem.ApplySlotGrid(ref state, formation, slots, count, slotsPerRow, facing);
 
         var job = new BattleMovePlanningJob
         {
@@ -260,13 +273,23 @@ public partial struct BattlePathAssignmentSystem : ISystem
         if (count <= 0)
             return;
 
-        // Discard the plan if the mode changed or a newer placement superseded it.
+        // Discard the plan if the mode changed or a newer placement superseded it. A newer request
+        // bumps the epoch and keeps MovePending set for its own plan, so that case is left alone.
+        // A mode change (for example Tab pressed mid-march) can never be picked up again, so the
+        // pending flag must be released or the formation would never fire or close up again.
         GameModeState modeState = SystemAPI.GetSingleton<GameModeState>();
-        if (modeState.Mode != GameMode.Battle || modeState.PlacementEpoch != planningEpoch)
+        if (modeState.Mode != GameMode.Battle)
+        {
+            ClearMovePending(ref state, planningFormation);
+            return;
+        }
+
+        if (modeState.PlacementEpoch != planningEpoch)
             return;
 
         EntityManager entityManager = state.EntityManager;
         int slotsPerRow = math.max(1, planningSlotsPerRow);
+        Entity plannedFormation = Entity.Null;
 
         for (int i = 0; i < count; i++)
         {
@@ -304,8 +327,34 @@ public partial struct BattlePathAssignmentSystem : ISystem
             FormationMember member = entityManager.GetComponentData<FormationMember>(entity);
             member.SlotIndex = slotIndex;
             member.Row = slotIndex / slotsPerRow;
+            member.SlotPosition = goal;
             entityManager.SetComponentData(entity, member);
+
+            plannedFormation = member.Formation;
         }
+
+        if (plannedFormation != Entity.Null && entityManager.Exists(plannedFormation))
+        {
+            FormationData data = entityManager.GetComponentData<FormationData>(plannedFormation);
+            data.Facing = planningFacing;
+            entityManager.SetComponentData(plannedFormation, data);
+            ClearMovePending(ref state, plannedFormation);
+        }
+    }
+
+    private static void ClearMovePending(ref SystemState state, Entity formation)
+    {
+        if (formation == Entity.Null)
+            return;
+
+        EntityManager entityManager = state.EntityManager;
+        if (!entityManager.Exists(formation) || !entityManager.HasComponent<FormationCombat>(formation))
+            return;
+
+        FormationCombat combat = entityManager.GetComponentData<FormationCombat>(formation);
+        combat.MovePending = 0;
+        combat.MovePendingTime = 0f;
+        entityManager.SetComponentData(formation, combat);
     }
 
     private void CompletePending()

@@ -36,6 +36,15 @@ public struct SoldierMovement : IComponentData
 
     /// <summary>Formation facing the soldier squares up to on the last leg of the march.</summary>
     public quaternion Facing;
+
+    /// <summary>Seconds spent on the current move. Bounds soldiers that can never reach their slot.</summary>
+    public float MoveTime;
+
+    /// <summary>
+    /// Arrival distance for this move; 0 falls back to the global setting. Compacting moves use a
+    /// looser tolerance so converging men settle instead of hovering a few centimetres apart.
+    /// </summary>
+    public float ArriveTolerance;
 }
 
 /// <summary>Enableable so the movement system iterates only marching soldiers without structural changes.</summary>
@@ -80,6 +89,12 @@ public struct FormationBattleSettings : IComponentData
     public float StuckTimeLimit;
     public float WaypointTolerance;
     public float FacingBlendDistance;
+
+    /// <summary>
+    /// Longest time a soldier may spend on one move. A stuck man is force-arrived so a single
+    /// unreachable slot can never freeze the formation's firing.
+    /// </summary>
+    public float MoveTimeLimit;
 }
 
 /// <summary>Singleton handle to the baked navigation grid.</summary>

@@ -82,6 +82,13 @@ public partial struct FormationPlacementSystem : ISystem
             battle.ValueRW.SlotsPerRow = slotsPerRow;
             battle.ValueRW.Generation++;
             battle.ValueRW.PlacementEpoch = epoch;
+
+            // Block volleys while the plan is being built; soldiers are not moving yet.
+            EntityManager entityManager = state.EntityManager;
+            FormationCombat combat = entityManager.GetComponentData<FormationCombat>(formation);
+            combat.MovePending = 1;
+            combat.MovePendingTime = 0f;
+            entityManager.SetComponentData(formation, combat);
             return;
         }
 
@@ -136,6 +143,35 @@ public partial struct FormationPlacementSystem : ISystem
 
         ApplySnappedSoldiers(ref state, formation, slots, slotsPerRow, facing);
         ApplySnappedRings(ref state, formation, slots);
+        ApplySlotGrid(ref state, formation, slots, usableSlots, slotsPerRow, facing);
+    }
+
+    /// <summary>
+    /// Persists the confirmed layout so the formation keeps an authoritative grid to compact its
+    /// ranks against when soldiers die.
+    /// </summary>
+    internal static void ApplySlotGrid(
+        ref SystemState state,
+        Entity formation,
+        DynamicBuffer<FormationPlacementSlot> slots,
+        int usableSlots,
+        int slotsPerRow,
+        quaternion facing)
+    {
+        EntityManager entityManager = state.EntityManager;
+        FormationData data = entityManager.GetComponentData<FormationData>(formation);
+        data.Facing = facing;
+        data.SlotsPerRow = math.max(1, slotsPerRow);
+        data.SlotCount = usableSlots;
+        entityManager.SetComponentData(formation, data);
+
+        if (!entityManager.HasBuffer<FormationSlot>(formation))
+            return;
+
+        DynamicBuffer<FormationSlot> grid = entityManager.GetBuffer<FormationSlot>(formation);
+        grid.ResizeUninitialized(usableSlots);
+        for (int i = 0; i < usableSlots; i++)
+            grid[i] = new FormationSlot { Position = slots[i].Position };
     }
 
     private void ApplySnappedSoldiers(
@@ -164,6 +200,7 @@ public partial struct FormationPlacementSystem : ISystem
 
             member.ValueRW.SlotIndex = slotIndex;
             member.ValueRW.Row = slotIndex / slotsPerRow;
+            member.ValueRW.SlotPosition = slotPosition;
 
             // Deployment is deterministic: cancel any leftover march and park the movement state.
             movement.ValueRW = new SoldierMovement

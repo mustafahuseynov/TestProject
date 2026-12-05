@@ -34,6 +34,13 @@ public class FormationPreviewRenderer : MonoBehaviour
     [Tooltip("Small lift above the formation plane to avoid z-fighting.")]
     [SerializeField] private float surfaceOffset = 0.02f;
 
+    [Header("Firing Range")]
+    [Tooltip("Translucent fill color of the selected formation's firing range.")]
+    [SerializeField] private Color rangeFillColor = new Color(1f, 0.42f, 0.2f, 0.07f);
+
+    [Tooltip("Outline color of the selected formation's firing range.")]
+    [SerializeField] private Color rangeRingColor = new Color(1f, 0.55f, 0.25f, 0.7f);
+
     private const int DiscSegments = 32;
     private const int MaxInstancesPerBatch = 1023;
 
@@ -48,13 +55,21 @@ public class FormationPreviewRenderer : MonoBehaviour
     private Matrix4x4[] matrices;
     private Matrix4x4[] batchMatrices;
     private readonly Matrix4x4[] arrowMatrices = new Matrix4x4[1];
+    private readonly Matrix4x4[] rangeFillMatrix = new Matrix4x4[1];
+    private readonly Matrix4x4[] rangeRingMatrix = new Matrix4x4[1];
     private Mesh discMesh;
     private Mesh arrowMesh;
+    private Mesh rangeRingMesh;
     private Material activeMaterial;
     private Material directionMaterial;
+    private Material rangeFillMaterial;
+    private Material rangeRingMaterial;
     private int instanceCount;
     private bool hasDirection;
     private bool isVisible;
+    private bool hasRange;
+    private Vector3 rangeCenter;
+    private float rangeRadius;
 
     public void SetLayout(IReadOnlyList<Vector3> slotPositions)
     {
@@ -97,6 +112,33 @@ public class FormationPreviewRenderer : MonoBehaviour
         hasDirection = false;
     }
 
+    /// <summary>
+    /// Shows the selected formation's firing circle. The same radius is used by the combat range
+    /// checks, so the drawing always represents the actual firing range.
+    /// </summary>
+    public void SetRange(Vector3 center, float radius)
+    {
+        if (radius <= 0.01f)
+        {
+            HideRange();
+            return;
+        }
+
+        rangeCenter = center;
+        rangeRadius = radius;
+        hasRange = true;
+    }
+
+    public void SetRangeVisible(bool visible)
+    {
+        hasRange = visible && rangeRadius > 0.01f;
+    }
+
+    public void HideRange()
+    {
+        hasRange = false;
+    }
+
     private void Awake()
     {
         EnsureResources();
@@ -112,6 +154,7 @@ public class FormationPreviewRenderer : MonoBehaviour
     private void OnDisable()
     {
         Hide();
+        HideRange();
     }
 
     private void OnDestroy()
@@ -122,25 +165,71 @@ public class FormationPreviewRenderer : MonoBehaviour
         if (directionMaterial != null)
             Destroy(directionMaterial);
 
+        if (rangeFillMaterial != null)
+            Destroy(rangeFillMaterial);
+
+        if (rangeRingMaterial != null)
+            Destroy(rangeRingMaterial);
+
         if (discMesh != null)
             Destroy(discMesh);
 
         if (arrowMesh != null)
             Destroy(arrowMesh);
+
+        if (rangeRingMesh != null)
+            Destroy(rangeRingMesh);
     }
 
     private void LateUpdate()
     {
-        if (!isVisible || (instanceCount <= 0 && !hasDirection))
+        bool hasPreview = isVisible && (instanceCount > 0 || hasDirection);
+        if (!hasRange && !hasPreview)
             return;
 
         if (activeMaterial == null || discMesh == null)
             EnsureResources();
 
-        if (matrices == null && !hasDirection)
+        if (hasRange)
+            DrawRange();
+
+        if (hasPreview && matrices != null)
+            DrawInstanced();
+    }
+
+    private void DrawRange()
+    {
+        if (rangeFillMaterial == null || rangeRingMaterial == null || discMesh == null || rangeRingMesh == null)
             return;
 
-        DrawInstanced();
+        float diameter = rangeRadius * 2f;
+        Vector3 fillPosition = rangeCenter + Vector3.up * surfaceOffset;
+        Vector3 ringPosition = rangeCenter + Vector3.up * (surfaceOffset + 0.006f);
+
+        rangeFillMatrix[0] = Matrix4x4.TRS(fillPosition, Quaternion.identity, new Vector3(diameter, 1f, diameter));
+        rangeRingMatrix[0] = Matrix4x4.TRS(ringPosition, Quaternion.identity, new Vector3(diameter, 1f, diameter));
+
+        Graphics.DrawMeshInstanced(
+            discMesh,
+            0,
+            rangeFillMaterial,
+            rangeFillMatrix,
+            1,
+            null,
+            ShadowCastingMode.Off,
+            false,
+            gameObject.layer);
+
+        Graphics.DrawMeshInstanced(
+            rangeRingMesh,
+            0,
+            rangeRingMaterial,
+            rangeRingMatrix,
+            1,
+            null,
+            ShadowCastingMode.Off,
+            false,
+            gameObject.layer);
     }
 
     private void DrawInstanced()
@@ -215,11 +304,20 @@ public class FormationPreviewRenderer : MonoBehaviour
         if (arrowMesh == null)
             arrowMesh = CreateArrowMesh();
 
+        if (rangeRingMesh == null)
+            rangeRingMesh = CreateRangeRingMesh(DiscSegments);
+
         if (activeMaterial == null)
             activeMaterial = CreateInstancedMaterial(previewMaterial, previewColor, "Formation Preview");
 
         if (directionMaterial == null)
             directionMaterial = CreateInstancedMaterial(null, directionColor, "Formation Facing");
+
+        if (rangeFillMaterial == null)
+            rangeFillMaterial = CreateInstancedMaterial(null, rangeFillColor, "Formation Range Fill");
+
+        if (rangeRingMaterial == null)
+            rangeRingMaterial = CreateInstancedMaterial(null, rangeRingColor, "Formation Range Ring");
     }
 
     private static Material CreateInstancedMaterial(Material source, Color color, string name)
@@ -336,6 +434,84 @@ public class FormationPreviewRenderer : MonoBehaviour
 
         // Instanced batches are culled using the mesh bounds, so keep them large enough
         // that a formation anywhere in the scene is not rejected at the origin.
+        mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 100000f);
+        return mesh;
+    }
+
+    /// <summary>
+    /// Unit annulus (outer radius 0.5). The instance matrix scales it to the firing radius, so the
+    /// outline thickness stays proportional to the circle. Both faces exist for low cameras.
+    /// </summary>
+    private static Mesh CreateRangeRingMesh(int segments)
+    {
+        segments = Mathf.Max(3, segments);
+        const float outerRadius = 0.5f;
+        const float innerRadius = 0.485f;
+
+        int verticesPerSide = (segments + 1) * 2;
+        int vertexCount = verticesPerSide * 2;
+        var vertices = new Vector3[vertexCount];
+        var normals = new Vector3[vertexCount];
+        var triangles = new int[segments * 12];
+
+        for (int side = 0; side < 2; side++)
+        {
+            int offset = side * verticesPerSide;
+            for (int i = 0; i <= segments; i++)
+            {
+                float angle = (Mathf.PI * 2f * i) / segments;
+                float cos = Mathf.Cos(angle);
+                float sin = Mathf.Sin(angle);
+                int outer = offset + i * 2;
+                int inner = outer + 1;
+                vertices[outer] = new Vector3(cos * outerRadius, 0f, sin * outerRadius);
+                vertices[inner] = new Vector3(cos * innerRadius, 0f, sin * innerRadius);
+                normals[outer] = side == 0 ? Vector3.up : Vector3.down;
+                normals[inner] = normals[outer];
+            }
+        }
+
+        int triangle = 0;
+        for (int side = 0; side < 2; side++)
+        {
+            int offset = side * verticesPerSide;
+            for (int i = 0; i < segments; i++)
+            {
+                int outer = offset + i * 2;
+                int inner = outer + 1;
+                int nextOuter = outer + 2;
+                int nextInner = inner + 2;
+
+                if (side == 0)
+                {
+                    triangles[triangle++] = outer;
+                    triangles[triangle++] = nextOuter;
+                    triangles[triangle++] = inner;
+                    triangles[triangle++] = nextOuter;
+                    triangles[triangle++] = nextInner;
+                    triangles[triangle++] = inner;
+                }
+                else
+                {
+                    triangles[triangle++] = outer;
+                    triangles[triangle++] = inner;
+                    triangles[triangle++] = nextOuter;
+                    triangles[triangle++] = nextOuter;
+                    triangles[triangle++] = inner;
+                    triangles[triangle++] = nextInner;
+                }
+            }
+        }
+
+        var mesh = new Mesh
+        {
+            name = "Formation Range Ring",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
         mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 100000f);
         return mesh;
     }

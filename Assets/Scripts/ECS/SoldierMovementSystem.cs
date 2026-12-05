@@ -31,6 +31,7 @@ public partial struct SoldierMovementSystem : ISystem
     private NativeParallelMultiHashMap<int, int> neighborHash;
     private NativeList<Entity> arrived;
     private NativeList<Entity> stuck;
+    private NativeList<Entity> timedOut;
     private NativeList<RingUpdate> ringUpdates;
 
     private PathfinderScratch recalcScratch;
@@ -51,6 +52,7 @@ public partial struct SoldierMovementSystem : ISystem
         neighborHash = new NativeParallelMultiHashMap<int, int>(1024, Allocator.Persistent);
         arrived = new NativeList<Entity>(64, Allocator.Persistent);
         stuck = new NativeList<Entity>(64, Allocator.Persistent);
+        timedOut = new NativeList<Entity>(64, Allocator.Persistent);
         ringUpdates = new NativeList<RingUpdate>(64, Allocator.Persistent);
         recalcScratch = default;
     }
@@ -62,6 +64,7 @@ public partial struct SoldierMovementSystem : ISystem
         if (neighborHash.IsCreated) neighborHash.Dispose();
         if (arrived.IsCreated) arrived.Dispose();
         if (stuck.IsCreated) stuck.Dispose();
+        if (timedOut.IsCreated) timedOut.Dispose();
         if (ringUpdates.IsCreated) ringUpdates.Dispose();
         recalcScratch.Dispose();
     }
@@ -92,6 +95,7 @@ public partial struct SoldierMovementSystem : ISystem
         gatherCounters[1] = 0;
         arrived.Clear();
         stuck.Clear();
+        timedOut.Clear();
         ringUpdates.Clear();
         neighborHash.Clear();
 
@@ -120,6 +124,7 @@ public partial struct SoldierMovementSystem : ISystem
             DeltaTime = deltaTime,
             Arrived = arrived.AsParallelWriter(),
             Stuck = stuck.AsParallelWriter(),
+            TimedOut = timedOut.AsParallelWriter(),
             Rings = ringUpdates.AsParallelWriter()
         }.ScheduleParallel(hashHandle);
 
@@ -128,6 +133,7 @@ public partial struct SoldierMovementSystem : ISystem
 
         ApplyRingTransforms(ref state);
         ApplyArrivals(ref state);
+        ReportTimedOut();
         ApplyStuckRecalculations(ref state, navigation, hasGrid);
     }
 
@@ -150,6 +156,7 @@ public partial struct SoldierMovementSystem : ISystem
 
         if (arrived.Capacity < soldierCount) arrived.Capacity = soldierCount;
         if (stuck.Capacity < soldierCount) stuck.Capacity = soldierCount;
+        if (timedOut.Capacity < soldierCount) timedOut.Capacity = soldierCount;
         if (ringUpdates.Capacity < soldierCount) ringUpdates.Capacity = soldierCount;
     }
 
@@ -186,7 +193,27 @@ public partial struct SoldierMovementSystem : ISystem
 
             entityManager.SetComponentEnabled<SoldierMoving>(entity, false);
             entityManager.GetBuffer<PathWaypoint>(entity).Clear();
+
+            if (entityManager.HasComponent<SoldierMovement>(entity))
+            {
+                SoldierMovement movement = entityManager.GetComponentData<SoldierMovement>(entity);
+                movement.MoveTime = 0f;
+                movement.StuckTime = 0f;
+                entityManager.SetComponentData(entity, movement);
+            }
         }
+    }
+
+    /// <summary>
+    /// A soldier that could not reach its slot within the time limit is force-arrived. Without this
+    /// one stuck man would keep SoldierMoving enabled and freeze the whole formation's volleys.
+    /// </summary>
+    private void ReportTimedOut()
+    {
+        for (int i = 0; i < timedOut.Length; i++)
+            UnityEngine.Debug.LogWarning(
+                $"[Soldiers] soldier {timedOut[i]} could not reach its slot in time and was stopped; " +
+                "the formation can fire again.");
     }
 
     private void ApplyStuckRecalculations(ref SystemState state, NavigationGrid navigation, bool hasGrid)
@@ -269,6 +296,7 @@ public partial struct SoldierMovementSystem : ISystem
 
         public NativeList<Entity>.ParallelWriter Arrived;
         public NativeList<Entity>.ParallelWriter Stuck;
+        public NativeList<Entity>.ParallelWriter TimedOut;
         public NativeList<RingUpdate>.ParallelWriter Rings;
 
         private void Execute(Entity entity, ref LocalTransform transform, ref SoldierMovement movement, in SoldierRingLink ringLink)
@@ -280,6 +308,16 @@ public partial struct SoldierMovementSystem : ISystem
 
             if (movement.Speed <= 0f)
                 movement.Speed = Settings.MoveSpeed;
+
+            movement.MoveTime += DeltaTime;
+
+            // Compacting moves use a looser tolerance so men converging into adjacent slots settle;
+            // the global tolerance stays tight for precise placements.
+            float arriveDistance = movement.ArriveTolerance > 0.01f
+                ? movement.ArriveTolerance
+                : Settings.ArriveDistance;
+            float moveTimeLimit = Settings.MoveTimeLimit > 0.5f ? Settings.MoveTimeLimit : 10f;
+            bool stalled = movement.MoveTime >= moveTimeLimit;
 
             DynamicBuffer<PathWaypoint> path = Paths[entity];
 
@@ -338,7 +376,7 @@ public partial struct SoldierMovementSystem : ISystem
                 float movedSqr = math.lengthsq(new float3(
                     candidate.x - position.x, 0f, candidate.z - position.z));
                 float expected = step * 0.25f;
-                if (movedSqr < expected * expected && targetDistance > Settings.ArriveDistance * 2f)
+                if (movedSqr < expected * expected && targetDistance > arriveDistance * 2f)
                     movement.StuckTime += DeltaTime;
                 else
                     movement.StuckTime = 0f;
@@ -346,16 +384,24 @@ public partial struct SoldierMovementSystem : ISystem
                 newPosition = candidate;
             }
 
-            bool arrivedNow = onFinalWaypoint && targetDistance <= Settings.ArriveDistance;
+            bool arrivedNow = (onFinalWaypoint && targetDistance <= arriveDistance) || stalled;
 
             if (arrivedNow)
             {
-                newPosition = movement.Target;
+                // Only snap on an exact arrival; stopping inside the looser tolerance keeps the
+                // close-up smooth instead of popping each man onto the slot.
+                if (!stalled && targetDistance <= Settings.ArriveDistance)
+                    newPosition = movement.Target;
+
                 movement.WaypointIndex = 0;
+                movement.MoveTime = 0f;
                 Arrived.AddNoResize(entity);
+
+                if (stalled)
+                    TimedOut.AddNoResize(entity);
             }
             else if (movement.StuckTime >= Settings.StuckTimeLimit &&
-                     targetDistance > Settings.ArriveDistance * 2f &&
+                     targetDistance > arriveDistance * 2f &&
                      HasGrid)
             {
                 Stuck.AddNoResize(entity);

@@ -58,6 +58,8 @@ public struct SoldierAnimationClips : IComponentData
 {
     public int IdleClip;
     public int WalkClip;
+    public int FireClip;
+    public int ReloadClip;
     public int Count;
 }
 
@@ -79,12 +81,21 @@ public static class SoldierAnimationSetup
         {
             // Keep one dummy entry so index-based reads stay valid even for a misconfigured asset.
             buffer.Add(default);
-            entityManager.SetComponentData(tableEntity, new SoldierAnimationClips { IdleClip = 0, WalkClip = 0, Count = 0 });
+            entityManager.SetComponentData(tableEntity, new SoldierAnimationClips
+            {
+                IdleClip = 0,
+                WalkClip = 0,
+                FireClip = 0,
+                ReloadClip = 0,
+                Count = 0
+            });
             return;
         }
 
         int idleClip = -1;
         int walkClip = -1;
+        int fireClip = -1;
+        int reloadClip = -1;
 
         for (int i = 0; i < count; i++)
         {
@@ -98,28 +109,45 @@ public static class SoldierAnimationSetup
                 Loop = (byte)(clip.Loop ? 1 : 0)
             });
 
-            if (clip.Name != null && clip.Name.IndexOf("idle", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            if (clip.Name == null)
+                continue;
+
+            if (clip.Name.IndexOf("idle", System.StringComparison.OrdinalIgnoreCase) >= 0)
                 idleClip = i;
-            else if (clip.Name != null && clip.Name.IndexOf("walk", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            else if (clip.Name.IndexOf("walk", System.StringComparison.OrdinalIgnoreCase) >= 0)
                 walkClip = i;
+            else if (clip.Name.IndexOf("fire", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                fireClip = i;
+            else if (clip.Name.IndexOf("reload", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                reloadClip = i;
         }
 
-        // Authored indices win: Mixamo clips are all named "mixamo.com", so names cannot tell idle
-        // and walk apart.
+        // Authored indices win: Mixamo clips are all named "mixamo.com", so names cannot tell the
+        // clips apart.
         if (model != null && (uint)model.IdleClipIndex < (uint)count)
             idleClip = model.IdleClipIndex;
         if (model != null && (uint)model.WalkClipIndex < (uint)count)
             walkClip = model.WalkClipIndex;
+        if (model != null && (uint)model.FireClipIndex < (uint)count)
+            fireClip = model.FireClipIndex;
+        if (model != null && (uint)model.ReloadClipIndex < (uint)count)
+            reloadClip = model.ReloadClipIndex;
 
         if (idleClip < 0)
             idleClip = 0;
         if (walkClip < 0)
             walkClip = 0;
+        if (fireClip < 0)
+            fireClip = idleClip;
+        if (reloadClip < 0)
+            reloadClip = idleClip;
 
         entityManager.SetComponentData(tableEntity, new SoldierAnimationClips
         {
             IdleClip = idleClip,
             WalkClip = walkClip,
+            FireClip = fireClip,
+            ReloadClip = reloadClip,
             Count = count
         });
     }

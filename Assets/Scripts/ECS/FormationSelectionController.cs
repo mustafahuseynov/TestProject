@@ -1,4 +1,7 @@
+using Unity.Collections;
 using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Transforms;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
@@ -16,6 +19,14 @@ public class FormationSelectionController : MonoBehaviour
     [Tooltip("Placement controller whose drag suppresses clicks. Defaults to this object's formation placement controller.")]
     [SerializeField] private FormationPlacementController placementController;
 
+    [Tooltip("Preview renderer used to draw the selected formation's firing range. Defaults to this object's renderer.")]
+    [SerializeField] private FormationPreviewRenderer previewRenderer;
+
+    private World cachedWorld;
+    private EntityQuery selectionQuery;
+    private EntityQuery soldierQuery;
+    private bool queriesCreated;
+
     private void Awake()
     {
         if (targetCamera == null)
@@ -23,6 +34,14 @@ public class FormationSelectionController : MonoBehaviour
 
         if (placementController == null)
             placementController = GetComponent<FormationPlacementController>();
+
+        if (previewRenderer == null)
+            previewRenderer = GetComponent<FormationPreviewRenderer>();
+    }
+
+    private void LateUpdate()
+    {
+        UpdateRangeIndicator();
     }
 
     private void Update()
@@ -57,5 +76,81 @@ public class FormationSelectionController : MonoBehaviour
                 HasClick = 1
             });
         }
+    }
+
+    /// <summary>
+    /// Keeps the firing-range circle in sync with the current selection. Uses the same
+    /// <see cref="FormationCombat.FiringRange"/> value as the volley system, so the drawing and the
+    /// actual combat range can never diverge.
+    /// </summary>
+    private void UpdateRangeIndicator()
+    {
+        if (previewRenderer == null)
+            previewRenderer = GetComponent<FormationPreviewRenderer>();
+
+        if (previewRenderer == null)
+            return;
+
+        World world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated)
+        {
+            previewRenderer.HideRange();
+            return;
+        }
+
+        EnsureQueries(world);
+        if (selectionQuery.IsEmptyIgnoreFilter)
+        {
+            previewRenderer.HideRange();
+            return;
+        }
+
+        EntityManager entityManager = world.EntityManager;
+        Entity selected = entityManager
+            .GetComponentData<FormationSelectionState>(selectionQuery.GetSingletonEntity())
+            .Selected;
+
+        if (selected == Entity.Null ||
+            !entityManager.Exists(selected) ||
+            !entityManager.HasComponent<FormationCombat>(selected))
+        {
+            previewRenderer.HideRange();
+            return;
+        }
+
+        FormationCombat combat = entityManager.GetComponentData<FormationCombat>(selected);
+        if (combat.IsRanged == 0 || combat.FiringRange <= 0.01f)
+        {
+            previewRenderer.HideRange();
+            return;
+        }
+
+        using NativeArray<FormationMember> members = soldierQuery.ToComponentDataArray<FormationMember>(Allocator.Temp);
+        using NativeArray<LocalTransform> transforms = soldierQuery.ToComponentDataArray<LocalTransform>(Allocator.Temp);
+
+        if (!FormationCombatRules.TryComputeCenter(members, transforms, selected, out float3 center))
+        {
+            previewRenderer.HideRange();
+            return;
+        }
+
+        previewRenderer.SetRange((Vector3)center, combat.FiringRange);
+        previewRenderer.SetRangeVisible(true);
+    }
+
+    private void EnsureQueries(World world)
+    {
+        if (cachedWorld == world && queriesCreated)
+            return;
+
+        cachedWorld = world;
+        queriesCreated = true;
+        EntityManager entityManager = world.EntityManager;
+
+        selectionQuery = entityManager.CreateEntityQuery(ComponentType.ReadOnly<FormationSelectionState>());
+        soldierQuery = entityManager.CreateEntityQuery(
+            ComponentType.ReadOnly<SoldierTag>(),
+            ComponentType.ReadOnly<FormationMember>(),
+            ComponentType.ReadOnly<LocalTransform>());
     }
 }

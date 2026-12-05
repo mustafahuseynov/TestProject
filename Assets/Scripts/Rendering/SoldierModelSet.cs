@@ -46,6 +46,12 @@ public class SoldierModelSet : ScriptableObject
     [Tooltip("Index of the walk clip in the clips array.")]
     [SerializeField] private int walkClipIndex = 1;
 
+    [Tooltip("Index of the Fire clip in the clips array. -1 falls back to the idle clip.")]
+    [SerializeField] private int fireClipIndex = 2;
+
+    [Tooltip("Index of the Reloading clip in the clips array. -1 falls back to the idle clip.")]
+    [SerializeField] private int reloadClipIndex = 3;
+
     [Tooltip("Height of the source model in meters. Soldiers are scaled to the configured soldier height.")]
     [SerializeField, Min(0.01f)] private float modelHeight = 1.8f;
 
@@ -53,6 +59,8 @@ public class SoldierModelSet : ScriptableObject
     public SoldierClipInfo[] Clips => clips;
     public int IdleClipIndex => idleClipIndex;
     public int WalkClipIndex => walkClipIndex;
+    public int FireClipIndex => fireClipIndex;
+    public int ReloadClipIndex => reloadClipIndex;
     public float ModelHeight => modelHeight;
 
     /// <summary>Materials in submesh order. Falls back to the legacy single material when needed.</summary>
@@ -74,7 +82,9 @@ public class SoldierModelSet : ScriptableObject
         SoldierClipInfo[] bakedClips,
         int idleIndex,
         int walkIndex,
-        float height)
+        float height,
+        int fireIndex = -1,
+        int reloadIndex = -1)
     {
         mesh = bakedMesh;
         materials = bakedMaterials ?? Array.Empty<Material>();
@@ -82,6 +92,8 @@ public class SoldierModelSet : ScriptableObject
         clips = bakedClips ?? Array.Empty<SoldierClipInfo>();
         idleClipIndex = idleIndex;
         walkClipIndex = walkIndex;
+        fireClipIndex = fireIndex;
+        reloadClipIndex = reloadIndex;
         modelHeight = Mathf.Max(0.01f, height);
     }
 }

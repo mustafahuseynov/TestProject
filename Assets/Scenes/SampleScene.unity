@@ -775,13 +775,13 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 87e71dc7c5d4e44854fe7680f93f538a, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::BattlefieldBootstrap
-  formationCount: 50
+  formationCount: 2
   soldiersPerFormation: 200
   soldiersPerRow: 20
   slotSpacing: 1
-  firstFormationPosition: {x: -2, y: 0, z: 6}
-  formationDepthGap: 18
-  formationColumns: 5
+  firstFormationPosition: {x: -2, y: 0, z: -8}
+  formationDepthGap: 24
+  formationColumns: 1
   formationColumnGap: 18
   stationPositionJitter: 0.15
   soldierRadius: 0.35
@@ -792,6 +792,8 @@ MonoBehaviour:
   selectedColor: {r: 1, g: 0.78, b: 0.25, a: 1}
   ringColor: {r: 1, g: 0.85, b: 0.35, a: 0.6}
   soldierModels: {fileID: 11400000, guid: 46efa6fd484335f468c1943503192ed0, type: 2}
+  meshLodBias: 0
+  forceMeshLod: -1
   battleMoveSpeed: 1.5
   battleTurnSpeed: 10
   battleArriveDistance: 0.05
@@ -800,6 +802,19 @@ MonoBehaviour:
   battleStuckTimeLimit: 0.75
   battleWaypointTolerance: 0.35
   battleFacingBlendDistance: 1.5
+  battleMoveTimeLimit: 10
+  firingRange: 35
+  volleyAccuracy: 1
+  releaseFraction: 0.35
+  combatObstacleLayers:
+    serializedVersion: 2
+    m_Bits: 4294967295
+  lineOfSightEnabled: 1
+  unitBlockingEnabled: 1
+  fallbackFireDuration: 0.9
+  fallbackReloadDuration: 1.6
+  muzzleHeight: 1.25
+  targetHeight: 1.1
 --- !u!114 &1391424041
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -814,6 +829,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::FormationSelectionController
   targetCamera: {fileID: 330585545}
   placementController: {fileID: 1391424037}
+  previewRenderer: {fileID: 1391424038}
 --- !u!114 &1391424042
 MonoBehaviour:
   m_ObjectHideFlags: 0

@@ -18,7 +18,7 @@ public class BattlefieldBootstrap : MonoBehaviour
 {
     [Header("Formations")]
     [Tooltip("Number of formations created at startup. At most 200 soldiers per formation.")]
-    [SerializeField] private int formationCount = 50;
+    [SerializeField] private int formationCount = 2;
 
     [Tooltip("Soldiers per formation. Each soldier is one entity.")]
     [SerializeField] private int soldiersPerFormation = 200;
@@ -30,14 +30,14 @@ public class BattlefieldBootstrap : MonoBehaviour
     [SerializeField] private float slotSpacing = 1f;
 
     [Tooltip("Center of the first formation, on the floor.")]
-    [SerializeField] private Vector3 firstFormationPosition = new Vector3(-2f, 0f, 6f);
+    [SerializeField] private Vector3 firstFormationPosition = new Vector3(-2f, 0f, -8f);
 
     [Tooltip("Distance between formation centers along +Z.")]
-    [SerializeField] private float formationDepthGap = 18f;
+    [SerializeField] private float formationDepthGap = 24f;
 
     [Tooltip("Formations per row. 1 keeps them in a single line along +Z.")]
     [Min(1)]
-    [SerializeField] private int formationColumns = 5;
+    [SerializeField] private int formationColumns = 1;
 
     [Tooltip("Distance between formation centers along +X when formations wrap into rows.")]
     [SerializeField] private float formationColumnGap = 18f;
@@ -109,6 +109,81 @@ public class BattlefieldBootstrap : MonoBehaviour
     [Tooltip("Distance from the slot at which a soldier starts turning to the formation's facing, so the unit ends the march squared up.")]
     [Min(0f)]
     [SerializeField] private float battleFacingBlendDistance = 1.5f;
+
+    [Tooltip("Longest time a soldier may spend walking to one slot. A man that still has not arrived is stopped so he can never freeze the formation's firing.")]
+    [Min(1f)]
+    [SerializeField] private float battleMoveTimeLimit = 10f;
+
+    [Header("Ranged Combat")]
+    [Tooltip("Radius of the firing circle drawn for a selected ranged formation and used by every range test.")]
+    [Min(1f)]
+    [SerializeField] private float firingRange = 35f;
+
+    [Tooltip("Probability that a valid shot kills its target.")]
+    [Range(0f, 1f)]
+    [SerializeField] private float volleyAccuracy = 1f;
+
+    [Tooltip("Fraction of the Fire clip at which the volley's shots are released.")]
+    [Range(0.05f, 0.95f)]
+    [SerializeField] private float releaseFraction = 0.35f;
+
+    [Tooltip("Obstacle layers used by the line-of-fire raycast.")]
+    [SerializeField] private LayerMask combatObstacleLayers = ~0;
+
+    [Tooltip("When enabled, static colliders block line of fire.")]
+    [SerializeField] private bool lineOfSightEnabled = true;
+
+    [Tooltip("When enabled, other soldier capsules block line of fire.")]
+    [SerializeField] private bool unitBlockingEnabled = true;
+
+    [Tooltip("Fire animation duration used when the running model has no Fire clip.")]
+    [Min(0.1f)]
+    [SerializeField] private float fallbackFireDuration = 0.9f;
+
+    [Tooltip("Reload animation duration used when the running model has no Reloading clip.")]
+    [Min(0.1f)]
+    [SerializeField] private float fallbackReloadDuration = 1.6f;
+
+    [Tooltip("Height of the muzzle above the shooter's feet.")]
+    [Min(0.1f)]
+    [SerializeField] private float muzzleHeight = 1.25f;
+
+    [Tooltip("Height of the aim point above the target's feet.")]
+    [Min(0.1f)]
+    [SerializeField] private float targetHeight = 1.1f;
+
+    [Tooltip("Fraction of the reload duration between two formation firing opportunities. Lower values let recently reloaded soldiers shoot again sooner.")]
+    [Range(0.05f, 1f)]
+    [SerializeField] private float volleyOpportunityFraction = 0.35f;
+
+    [Tooltip("Deterministic ± spread applied to each soldier's reload so a rank never reloads in perfect lockstep.")]
+    [Range(0f, 0.4f)]
+    [SerializeField] private float reloadJitterFraction = 0.1f;
+
+    [Header("Formation Reorganization")]
+    [Tooltip("Seconds a formation waits after a casualty before local redistribution runs.")]
+    [Min(0f)]
+    [SerializeField] private float reorganizeCooldown = 0.35f;
+
+    [Tooltip("How many columns a soldier may step sideways to fill a gap.")]
+    [Min(1)]
+    [SerializeField] private int reorganizeMaxLateralSteps = 2;
+
+    [Tooltip("How many ranks a soldier may advance to fill a gap.")]
+    [Min(1)]
+    [SerializeField] private int reorganizeMaxRankAdvance = 2;
+
+    [Tooltip("How many repair passes each reorganization runs; bounds how far a gap can ripple.")]
+    [Min(1)]
+    [SerializeField] private int reorganizeMaxPasses = 3;
+
+    [Tooltip("Share of the living formation allowed to shuffle sideways per reorganization.")]
+    [Range(0.01f, 0.5f)]
+    [SerializeField] private float reorganizeLateralShare = 0.125f;
+
+    [Tooltip("Longest world-space move a reorganizing soldier may receive.")]
+    [Min(0.1f)]
+    [SerializeField] private float reorganizeMaxMoveDistance = 4f;
 
     private const float RingHeight = 0.02f;
     private const int PathCapacity = 256;
@@ -190,6 +265,8 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(SoldierMovement),
             typeof(SoldierMoving),
             typeof(SoldierRingLink),
+            typeof(SoldierVolleyMember),
+            typeof(SoldierCombatState),
             typeof(PathWaypoint),
             typeof(URPMaterialPropertyBaseColor)
         };
@@ -222,20 +299,56 @@ public class BattlefieldBootstrap : MonoBehaviour
 
         EntityArchetype formationArchetype = entityManager.CreateArchetype(
             typeof(FormationData),
-            typeof(FormationSelected));
+            typeof(FormationCombat),
+            typeof(FormationSelected),
+            typeof(FormationSlot));
 
         float4 ringHiddenColor = new float4(ToFloat4(ringColor).xyz, 0f);
         int formationColumnCount = Mathf.Max(1, formationColumns);
 
+        float fireDuration = ResolveClipLength(clipSnapshot, clipTable.FireClip, fallbackFireDuration);
+        float reloadDuration = ResolveClipLength(clipSnapshot, clipTable.ReloadClip, fallbackReloadDuration);
+        float releaseTime = Mathf.Clamp(fireDuration * releaseFraction, 0.01f, fireDuration - 0.01f);
+
+        Entity[] formations = new Entity[formationCount];
+
         for (int formationIndex = 0; formationIndex < formationCount; formationIndex++)
         {
             float4 baseColor = ResolveFormationColor(formationIndex);
+            quaternion formationRotation =
+                formationCount == 2 && (formationIndex & 1) == 1
+                    ? Quaternion.Euler(0f, 180f, 0f)
+                    : Quaternion.identity;
+
             Entity formation = entityManager.CreateEntity(formationArchetype);
+            formations[formationIndex] = formation;
+
             entityManager.SetComponentData(formation, new FormationData
             {
                 Index = formationIndex,
                 SoldierCount = soldiersPerFormation,
-                BaseColor = baseColor
+                BaseColor = baseColor,
+                Facing = formationRotation,
+                SlotsPerRow = Mathf.Max(1, soldiersPerRow),
+                SlotCount = soldiersPerFormation
+            });
+            entityManager.SetComponentData(formation, new FormationCombat
+            {
+                IsRanged = 1,
+                Enemy = Entity.Null,
+                FiringRange = firingRange,
+                FireDuration = fireDuration,
+                ReloadDuration = reloadDuration,
+                ReleaseTime = releaseTime,
+                Accuracy = volleyAccuracy,
+                Phase = VolleyPhase.Ready,
+                PhaseTimer = 0f,
+                ReleaseTimer = 0f,
+                ReleasePending = 0,
+                Released = 0,
+                MovePending = 0,
+                RosterDirty = 0,
+                VolleyId = 0
             });
             entityManager.SetComponentEnabled<FormationSelected>(formation, false);
 
@@ -250,17 +363,20 @@ public class BattlefieldBootstrap : MonoBehaviour
                 entityManager.CreateEntity(soldierArchetype, soldiers);
                 entityManager.CreateEntity(ringArchetype, rings);
 
+                // The layout is written before the spawn loop because adding render components below
+                // performs structural changes that invalidate a buffer handle.
+                DynamicBuffer<FormationSlot> formationSlots = entityManager.GetBuffer<FormationSlot>(formation);
+                formationSlots.ResizeUninitialized(soldiersPerFormation);
+
+                for (int slot = 0; slot < soldiersPerFormation; slot++)
+                    formationSlots[slot] = new FormationSlot { Position = GetStationedPosition(center, slot, formationIndex, formationRotation) };
+
                 for (int slot = 0; slot < soldiersPerFormation; slot++)
                 {
-                    float3 position = GetInitialSlotPosition(center, slot);
-                    position = (float3)FormationImperfection.Scatter(
-                        (Vector3)position,
-                        Quaternion.identity,
-                        stationPositionJitter,
-                        FormationImperfection.Hash((uint)(formationIndex + 1), slot));
+                    float3 position = GetStationedPosition(center, slot, formationIndex, formationRotation);
 
                     entityManager.SetComponentData(soldiers[slot], LocalTransform.FromPositionRotationScale(
-                        position, quaternion.identity, renderSetup.VisualScale));
+                        position, formationRotation, renderSetup.VisualScale));
                     entityManager.SetComponentData(soldiers[slot], new SoldierVisualData
                     {
                         Radius = renderSetup.VisualRadius,
@@ -270,7 +386,8 @@ public class BattlefieldBootstrap : MonoBehaviour
                     {
                         Formation = formation,
                         SlotIndex = slot,
-                        Row = GetInitialSlotRow(slot)
+                        Row = GetInitialSlotRow(slot),
+                        SlotPosition = position
                     });
                     entityManager.SetComponentData(soldiers[slot], new SoldierMovement
                     {
@@ -279,8 +396,15 @@ public class BattlefieldBootstrap : MonoBehaviour
                         Speed = battleMoveSpeed,
                         StuckTime = 0f,
                         WaypointIndex = 0,
-                        Facing = quaternion.identity
+                        Facing = formationRotation
                     });
+                    entityManager.SetComponentData(soldiers[slot], new SoldierVolleyMember
+                    {
+                        Participating = 0,
+                        Target = Entity.Null,
+                        VolleyId = 0
+                    });
+                    entityManager.SetComponentData(soldiers[slot], new SoldierCombatState());
                     entityManager.SetComponentEnabled<SoldierMoving>(soldiers[slot], false);
                     entityManager.SetComponentData(soldiers[slot], new SoldierRingLink { Ring = rings[slot] });
 
@@ -319,6 +443,27 @@ public class BattlefieldBootstrap : MonoBehaviour
                 }
             }
         }
+
+        // Pair formations into opposing sides. With the two-formation setup this makes each the
+        // other's enemy; larger counts pair around a ring so every formation has a valid target.
+        if (formations.Length > 1)
+        {
+            for (int i = 0; i < formations.Length; i++)
+            {
+                FormationCombat combat = entityManager.GetComponentData<FormationCombat>(formations[i]);
+                combat.Enemy = formations[(i + 1) % formations.Length];
+                entityManager.SetComponentData(formations[i], combat);
+            }
+        }
+    }
+
+    private static float ResolveClipLength(SoldierClipElement[] clips, int index, float fallback)
+    {
+        if (clips == null || index < 0 || index >= clips.Length)
+            return Mathf.Max(0.1f, fallback);
+
+        float length = clips[index].Length;
+        return length > 0.01f ? length : Mathf.Max(0.1f, fallback);
     }
 
     private static bool HasGlobals(EntityManager entityManager)
@@ -372,7 +517,9 @@ public class BattlefieldBootstrap : MonoBehaviour
             typeof(FormationPlacementSlot),
             typeof(GameModeState),
             typeof(BattleMoveRequest),
-            typeof(FormationBattleSettings)
+            typeof(FormationBattleSettings),
+            typeof(FormationCombatSettings),
+            typeof(CombatCasualty)
         };
 
         if (animated)
@@ -408,16 +555,56 @@ public class BattlefieldBootstrap : MonoBehaviour
             SeparationWeight = battleSeparationWeight,
             StuckTimeLimit = battleStuckTimeLimit,
             WaypointTolerance = battleWaypointTolerance,
-            FacingBlendDistance = battleFacingBlendDistance
+            FacingBlendDistance = battleFacingBlendDistance,
+            MoveTimeLimit = battleMoveTimeLimit
+        });
+        entityManager.SetComponentData(globals, new FormationCombatSettings
+        {
+            FallbackFireDuration = fallbackFireDuration,
+            FallbackReloadDuration = fallbackReloadDuration,
+            ReleaseFraction = releaseFraction,
+            MuzzleHeight = muzzleHeight,
+            TargetHeight = targetHeight,
+            UnitBlockerRadius = soldierRadius,
+            ObstacleLayerMask = combatObstacleLayers,
+            LineOfSightEnabled = (byte)(lineOfSightEnabled ? 1 : 0),
+            UnitBlockingEnabled = (byte)(unitBlockingEnabled ? 1 : 0),
+            VolleyOpportunityFraction = volleyOpportunityFraction,
+            ReloadJitterFraction = reloadJitterFraction,
+            ReorganizeCooldown = reorganizeCooldown,
+            ReorganizeMaxLateralSteps = reorganizeMaxLateralSteps,
+            ReorganizeMaxRankAdvance = reorganizeMaxRankAdvance,
+            ReorganizeMaxPasses = reorganizeMaxPasses,
+            ReorganizeLateralShare = reorganizeLateralShare,
+            ReorganizeMaxMoveDistance = reorganizeMaxMoveDistance
         });
 
         // Reserve the preview buffer once so placing a formation never reallocates.
         entityManager.GetBuffer<FormationPlacementSlot>(globals).ResizeUninitialized(soldiersPerFormation);
 
+        // Reserve the casualty queue as well; volleys append without reallocating.
+        DynamicBuffer<CombatCasualty> casualties = entityManager.GetBuffer<CombatCasualty>(globals);
+        casualties.ResizeUninitialized(soldiersPerFormation);
+        casualties.Clear();
+
         return globals;
     }
 
-    private float3 GetInitialSlotPosition(float3 center, int slot)
+    /// <summary>
+    /// Slot position including the stationing scatter. Deterministic, so the stored layout and the
+    /// spawned transform always match.
+    /// </summary>
+    private float3 GetStationedPosition(float3 center, int slot, int formationIndex, quaternion rotation)
+    {
+        float3 position = GetInitialSlotPosition(center, slot, rotation);
+        return (float3)FormationImperfection.Scatter(
+            (Vector3)position,
+            rotation,
+            stationPositionJitter,
+            FormationImperfection.Hash((uint)(formationIndex + 1), slot));
+    }
+
+    private float3 GetInitialSlotPosition(float3 center, int slot, quaternion rotation)
     {
         int perRow = Mathf.Max(1, soldiersPerRow);
         int rowCount = Mathf.CeilToInt((float)soldiersPerFormation / perRow);
@@ -429,9 +616,12 @@ public class BattlefieldBootstrap : MonoBehaviour
         float rowWidth = (soldiersInRow - 1) * slotSpacing;
         float depth = (rowCount - 1) * slotSpacing;
 
-        float x = center.x - fullWidth * 0.5f + (fullWidth - rowWidth) * 0.5f + column * slotSpacing;
-        float z = center.z - depth * 0.5f + row * slotSpacing;
-        return new float3(x, center.y, z);
+        float x = -fullWidth * 0.5f + (fullWidth - rowWidth) * 0.5f + column * slotSpacing;
+
+        // Row 0 is the front rank, so it sits on the +Z side before the formation rotation.
+        float z = depth * 0.5f - row * slotSpacing;
+
+        return center + math.mul(rotation, new float3(x, 0f, z));
     }
 
     /// <summary>Row the initial grid places the soldier in; it seeds rank preservation.</summary>

@@ -17,9 +17,13 @@ public class SoldierVatBakerWindow : EditorWindow
     [SerializeField] private GameObject model;
     [SerializeField] private AnimationClip idleClip;
     [SerializeField] private AnimationClip walkClip;
+    [SerializeField] private AnimationClip fireClip;
+    [SerializeField] private AnimationClip reloadClip;
     [SerializeField] private float walkReferenceSpeed = 1.5f;
     [SerializeField] private int idleFps = 8;
     [SerializeField] private int walkFps = 20;
+    [SerializeField] private int fireFps = 20;
+    [SerializeField] private int reloadFps = 20;
     [SerializeField] private int extraLods = 5;
     [SerializeField] private float firstLodScreenHeight = 0.30f;
     [SerializeField] private float lodScreenHeightStep = 0.5f;
@@ -52,6 +56,10 @@ public class SoldierVatBakerWindow : EditorWindow
                 new GUIContent("Idle Clip", "Idle clip, authored in place."), idleClip, typeof(AnimationClip), false);
             walkClip = (AnimationClip)EditorGUILayout.ObjectField(
                 new GUIContent("Walk Clip", "Walking clip, authored in place."), walkClip, typeof(AnimationClip), false);
+            fireClip = (AnimationClip)EditorGUILayout.ObjectField(
+                new GUIContent("Fire Clip", "Optional firing clip, played once per volley."), fireClip, typeof(AnimationClip), false);
+            reloadClip = (AnimationClip)EditorGUILayout.ObjectField(
+                new GUIContent("Reload Clip", "Optional reloading clip, played once after firing."), reloadClip, typeof(AnimationClip), false);
             walkReferenceSpeed = EditorGUILayout.FloatField(
                 new GUIContent("Walk Reference Speed", "Speed in m/s the walk clip was authored for."), Mathf.Max(0.1f, walkReferenceSpeed));
 
@@ -61,6 +69,10 @@ public class SoldierVatBakerWindow : EditorWindow
                 new GUIContent("Idle Fps", "Idle bake rate. Idle is slow, so a low rate saves texture memory."), idleFps, 5, 60);
             walkFps = EditorGUILayout.IntSlider(
                 new GUIContent("Walk Fps", "Walk bake rate."), walkFps, 5, 60);
+            fireFps = EditorGUILayout.IntSlider(
+                new GUIContent("Fire Fps", "Fire clip bake rate."), fireFps, 5, 60);
+            reloadFps = EditorGUILayout.IntSlider(
+                new GUIContent("Reload Fps", "Reloading clip bake rate."), reloadFps, 5, 60);
             extraLods = EditorGUILayout.IntSlider(
                 new GUIContent(
                     "Extra Lods",
@@ -141,7 +153,11 @@ public class SoldierVatBakerWindow : EditorWindow
                     JointsMaxLod = jointsMaxLod,
                     IncludeJoints = includeJoints,
                 },
-                yawOffsetDegrees);
+                yawOffsetDegrees,
+                fireClip,
+                fireFps,
+                reloadClip,
+                reloadFps);
 
             RegisterInLibrary(modelSet);
         }
@@ -229,6 +245,8 @@ public static class SoldierVatBaker
     private sealed class ClipSpec
     {
         public AnimationClip Clip;
+        public string Name;
+        public bool Loop;
         public float Fps;
         public float ReferenceSpeed;
         public int StartRow;
@@ -255,6 +273,39 @@ public static class SoldierVatBaker
         LodBakeSettings lod,
         float yawOffsetDegrees)
     {
+        return Bake(
+            modelAsset,
+            outputFolder,
+            assetName,
+            idleClip,
+            idleFps,
+            walkClip,
+            walkFps,
+            walkReferenceSpeed,
+            lod,
+            yawOffsetDegrees,
+            null,
+            20f,
+            null,
+            20f);
+    }
+
+    public static SoldierModelSet Bake(
+        GameObject modelAsset,
+        string outputFolder,
+        string assetName,
+        AnimationClip idleClip,
+        float idleFps,
+        AnimationClip walkClip,
+        float walkFps,
+        float walkReferenceSpeed,
+        LodBakeSettings lod,
+        float yawOffsetDegrees,
+        AnimationClip fireClip,
+        float fireFps,
+        AnimationClip reloadClip,
+        float reloadFps)
+    {
         if (modelAsset == null)
             throw new ArgumentNullException(nameof(modelAsset));
         if (idleClip == null || walkClip == null)
@@ -262,11 +313,48 @@ public static class SoldierVatBaker
 
         EnsureFolder(outputFolder);
 
-        var clips = new[]
+        var clipList = new List<ClipSpec>
         {
-            new ClipSpec { Clip = idleClip, Fps = Mathf.Max(1f, idleFps) },
-            new ClipSpec { Clip = walkClip, Fps = Mathf.Max(1f, walkFps), ReferenceSpeed = Mathf.Max(0.1f, walkReferenceSpeed) }
+            new ClipSpec
+            {
+                Clip = idleClip,
+                Name = "Idle",
+                Loop = true,
+                Fps = Mathf.Max(1f, idleFps)
+            },
+            new ClipSpec
+            {
+                Clip = walkClip,
+                Name = "Walk",
+                Loop = true,
+                Fps = Mathf.Max(1f, walkFps),
+                ReferenceSpeed = Mathf.Max(0.1f, walkReferenceSpeed)
+            }
         };
+
+        if (fireClip != null)
+        {
+            clipList.Add(new ClipSpec
+            {
+                Clip = fireClip,
+                Name = "Fire",
+                Loop = false,
+                Fps = Mathf.Max(1f, fireFps)
+            });
+        }
+
+        if (reloadClip != null)
+        {
+            clipList.Add(new ClipSpec
+            {
+                Clip = reloadClip,
+                Name = "Reloading",
+                Loop = false,
+                Fps = Mathf.Max(1f, reloadFps)
+            });
+        }
+
+        ClipSpec[] clips = clipList.ToArray();
 
         int totalRows = 0;
         foreach (ClipSpec clip in clips)
@@ -341,8 +429,13 @@ public static class SoldierVatBaker
             {
                 for (int frameIndex = 0; frameIndex < spec.FrameCount; frameIndex++)
                 {
-                    // Looped clips sample [0, length) so the last frame never duplicates the first.
-                    float normalized = spec.FrameCount > 1 ? frameIndex / (float)spec.FrameCount : 0f;
+                    // Looped clips sample [0, length) so the last frame never duplicates the first;
+                    // one-shot clips include the final pose.
+                    float normalized = spec.FrameCount > 1
+                        ? (spec.Loop
+                            ? frameIndex / (float)spec.FrameCount
+                            : frameIndex / (float)(spec.FrameCount - 1))
+                        : 0f;
                     spec.Clip.SampleAnimation(instance, spec.Clip.length * normalized);
 
                     foreach (RendererPart part in parts)
@@ -420,21 +513,37 @@ public static class SoldierVatBaker
                 parts, positionTexture, normalTexture, textureHeight, rowsPerFrame, submeshCount, stem, outputFolder);
 
             var clipInfos = new SoldierClipInfo[clips.Length];
+            int fireIndex = -1;
+            int reloadIndex = -1;
+
             for (int i = 0; i < clips.Length; i++)
             {
                 clipInfos[i] = new SoldierClipInfo
                 {
-                    Name = ResolveClipName(clips[i].Clip, i == 0 ? "Idle" : "Walk"),
+                    Name = clips[i].Name,
                     StartRow = clips[i].StartRow,
                     FrameCount = clips[i].FrameCount,
                     Fps = clips[i].Fps,
-                    Loop = true,
+                    Loop = clips[i].Loop,
                     ReferenceSpeed = clips[i].ReferenceSpeed
                 };
+
+                if (clips[i].Name == "Fire")
+                    fireIndex = i;
+                else if (clips[i].Name == "Reloading")
+                    reloadIndex = i;
             }
 
             var modelSet = ScriptableObject.CreateInstance<SoldierModelSet>();
-            modelSet.Configure(runtimeMesh, bakedMaterials, clipInfos, 0, 1, bounds.size.y);
+            modelSet.Configure(
+                runtimeMesh,
+                bakedMaterials,
+                clipInfos,
+                0,
+                1,
+                bounds.size.y,
+                fireIndex,
+                reloadIndex);
             string modelSetPath = $"{outputFolder}/{stem}.asset";
             AssetDatabase.CreateAsset(modelSet, modelSetPath);
 
@@ -442,11 +551,18 @@ public static class SoldierVatBaker
             Selection.activeObject = modelSet;
             EditorGUIUtility.PingObject(modelSet);
 
+            var clipReport = new System.Text.StringBuilder();
+            for (int i = 0; i < clips.Length; i++)
+            {
+                clipReport.Append(
+                    $"{clipInfos[i].Name} {clips[i].FrameCount}f @ {clips[i].Fps}fps" +
+                    (clipInfos[i].Loop ? " loop; " : " once; "));
+            }
+
             Debug.Log(
                 $"VAT bake complete for '{modelSetPath}': {parts.Length} skinned renderer(s) merged into " +
                 $"{vertexCount} vertices / {submeshCount} submesh(es), {totalRows} frames " +
-                $"({clipInfos[0].Name} {clips[0].FrameCount}f @ {clips[0].Fps}fps, {clipInfos[1].Name} {clips[1].FrameCount}f @ {clips[1].Fps}fps), " +
-                $"{runtimeMesh.lodCount} LODs, model height {bounds.size.y:0.###}m, " +
+                $"({clipReport}), {runtimeMesh.lodCount} LODs, model height {bounds.size.y:0.###}m, " +
                 $"atlas {positionTexture.width}x{positionTexture.height} RGBAHalf per texture.");
 
             return modelSet;

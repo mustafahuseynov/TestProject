@@ -21,6 +21,9 @@ public struct FormationMember : IComponentData
 
     /// <summary>Row (rank) the soldier holds. Assignments preserve it whenever the new formation allows it.</summary>
     public int Row;
+
+    /// <summary>Exact slot position the soldier owns. Survives death so a replacement can be sent there.</summary>
+    public float3 SlotPosition;
 }
 
 /// <summary>Per-formation data shared by selection and placement.</summary>
@@ -29,6 +32,24 @@ public struct FormationData : IComponentData
     public int Index;
     public int SoldierCount;
     public float4 BaseColor;
+
+    /// <summary>Direction the formation faces. Row 0 is always the front rank for this facing.</summary>
+    public quaternion Facing;
+
+    /// <summary>Slots in a full row of the grid. Defines each slot's column and rank.</summary>
+    public int SlotsPerRow;
+
+    /// <summary>Number of slots in the grid. Indexes in [0, SlotCount) are row-major.</summary>
+    public int SlotCount;
+}
+
+/// <summary>
+/// Row-major copy of the formation's ideal layout. Combat reorganization reads it to move survivors
+/// into a compact block, so it must always describe the last confirmed placement.
+/// </summary>
+public struct FormationSlot : IBufferElementData
+{
+    public float3 Position;
 }
 
 /// <summary>Enableable so selecting a formation never causes a structural change.</summary>

@@ -24,12 +24,26 @@ MonoBehaviour:
     Fps: 8
     Loop: 1
     ReferenceSpeed: 0
-  - Name: Walking
+  - Name: Walk
     StartRow: 67
     FrameCount: 21
     Fps: 20
     Loop: 1
     ReferenceSpeed: 1.5
+  - Name: Fire
+    StartRow: 88
+    FrameCount: 21
+    Fps: 20
+    Loop: 0
+    ReferenceSpeed: 0
+  - Name: Reloading
+    StartRow: 109
+    FrameCount: 66
+    Fps: 20
+    Loop: 0
+    ReferenceSpeed: 0
   idleClipIndex: 0
   walkClipIndex: 1
+  fireClipIndex: 2
+  reloadClipIndex: 3
   modelHeight: 1.7984822
